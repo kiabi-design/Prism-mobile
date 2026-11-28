@@ -7,20 +7,20 @@ import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
 
 const int _unknownEnd = 1 << 62;
-const int _minSplit = 512 * 1024; // меньше этого сегменты не дробим
+const int _minSplit = 512 * 1024;
 const int _maxRetries = 6;
 
 enum DlStatus { queued, running, paused, error, merging, done }
 
-/// Один сегмент файла: байты [start..end] (включительно).
-/// Данные пишутся в отдельный part-файл, его длина = реальный прогресс.
+/// Сегмент файла: байты [start..end] включительно.
+/// Прогресс хранится в part-файле, его длина = скачанное.
 class Segment {
   Segment(this.id, this.start, this.end) : pos = start;
 
   final int id;
   final int start;
-  int end; // может уменьшиться, если у сегмента «украли» вторую половину
-  int pos; // следующий байт, который нужно получить
+  int end;
+  int pos;
   bool active = false;
   bool failed = false;
 
@@ -43,13 +43,15 @@ class Download extends ChangeNotifier {
     required this.base,
     required this.work,
     required this.connections,
+    this.headers = const <String, String>{},
   }) : created = DateTime.now().millisecondsSinceEpoch;
 
   final String id;
   final String url;
+  final Map<String, String> headers;
   String fileName;
-  final Directory base; // сюда ложится готовый файл
-  final Directory work; // части и состояние
+  final Directory base;
+  final Directory work;
   int connections;
   int created;
   int total = -1;
@@ -79,7 +81,7 @@ class Download extends ChangeNotifier {
     return (downloaded / total).clamp(0.0, 1.0).toDouble();
   }
 
-  // ---------- сохранение состояния ----------
+  // ---------- состояние на диске ----------
 
   Map<String, dynamic> toJson() => {
         'id': id,
@@ -93,6 +95,7 @@ class Download extends ChangeNotifier {
         'status': status.name,
         'error': error,
         'savedPath': savedPath,
+        'headers': headers,
         'nextSegId': _nextSegId,
         'segments': [
           for (final s in segments) {'id': s.id, 'start': s.start, 'end': s.end}
@@ -108,6 +111,7 @@ class Download extends ChangeNotifier {
       base: base,
       work: work,
       connections: j['connections'],
+      headers: Map<String, String>.from((j['headers'] ?? {}) as Map),
     )
       ..created = j['created']
       ..total = j['total']
@@ -120,7 +124,6 @@ class Download extends ChangeNotifier {
         for (final s in j['segments']) Segment(s['id'], s['start'], s['end'])
       ];
     final st = DlStatus.values.byName(j['status']);
-    // всё, что было «в процессе», после перезапуска считаем приостановленным
     d.status = (st == DlStatus.done || st == DlStatus.error)
         ? st
         : DlStatus.paused;
@@ -145,7 +148,6 @@ class Download extends ChangeNotifier {
     s.pos = math.min(s.start + len, s.end + 1);
   }
 
-  /// Читает с диска, сколько байт каждого сегмента уже есть.
   Future<void> loadProgress() async {
     if (status == DlStatus.done) return;
     for (final s in segments) {
@@ -197,7 +199,7 @@ class Download extends ChangeNotifier {
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 20)
       ..autoUncompress = false
-      ..userAgent = 'Mozilla/5.0 (compatible; PrismMobile/0.1)';
+      ..userAgent = 'Mozilla/5.0 (compatible; PrismMobile/0.2)';
     _client = client;
     try {
       await work.create(recursive: true);
@@ -248,7 +250,11 @@ class Download extends ChangeNotifier {
     notifyListeners();
   }
 
-  // ---------- разведка: размер, поддержка Range, ETag ----------
+  // ---------- разведка ----------
+
+  void _applyHeaders(HttpClientRequest r) {
+    headers.forEach((k, v) => r.headers.set(k, v));
+  }
 
   Future<void> _discard(HttpClientResponse r) async {
     final sub = r.listen((_) {});
@@ -257,6 +263,7 @@ class Download extends ChangeNotifier {
 
   Future<void> _probe() async {
     final req = await _client!.getUrl(Uri.parse(url));
+    _applyHeaders(req);
     req.headers.set(HttpHeaders.rangeHeader, 'bytes=0-0');
     req.headers.set(HttpHeaders.acceptEncodingHeader, 'identity');
     final res = await req.close().timeout(const Duration(seconds: 30));
@@ -268,7 +275,7 @@ class Download extends ChangeNotifier {
       total = m != null ? int.parse(m.group(1)!) : -1;
     } else if (res.statusCode == 200) {
       ranges = false;
-      total = res.contentLength; // -1, если сервер не сообщил
+      total = res.contentLength;
     } else {
       final code = res.statusCode;
       await _discard(res);
@@ -340,8 +347,6 @@ class Download extends ChangeNotifier {
     }
   }
 
-  /// Берёт свободный сегмент. Если свободных нет — отнимает вторую половину
-  /// у самого большого сегмента, который сейчас качается.
   Segment? _claim() {
     for (final s in segments) {
       if (!s.active && !s.complete && !s.failed) {
@@ -404,6 +409,7 @@ class Download extends ChangeNotifier {
     }
 
     final req = await _client!.getUrl(Uri.parse(url));
+    _applyHeaders(req);
     req.headers.set(HttpHeaders.acceptEncodingHeader, 'identity');
     if (ranges) {
       req.headers.set(HttpHeaders.rangeHeader, 'bytes=${s.pos}-${s.end}');
@@ -442,7 +448,7 @@ class Download extends ChangeNotifier {
         final allowed = s.end - s.pos + 1;
         if (allowed <= 0) break;
         final n = math.min(chunk.length, allowed);
-        s.pos += n; // заранее «занимаем» байты, чтобы кража считала верно
+        s.pos += n;
         await raf.writeFrom(chunk, 0, n);
         if (s.pos > s.end) break;
       }
@@ -484,9 +490,6 @@ class Download extends ChangeNotifier {
       try {
         await out.close();
       } catch (_) {}
-      for (final s in segments) {
-        s.pos = s.start; // заставим пересчитать прогресс с диска
-      }
       await loadProgress();
       rethrow;
     }
@@ -539,7 +542,8 @@ class DownloadManager extends ChangeNotifier {
     notifyListeners();
   }
 
-  Download add(String url, int connections) {
+  Download add(String url, int connections,
+      {Map<String, String> headers = const <String, String>{}}) {
     final d = Download(
       id: DateTime.now().microsecondsSinceEpoch.toString(),
       url: url,
@@ -547,6 +551,7 @@ class DownloadManager extends ChangeNotifier {
       base: base,
       work: work,
       connections: connections,
+      headers: headers,
     );
     d.addListener(notifyListeners);
     items.insert(0, d);
