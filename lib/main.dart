@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:share_plus/share_plus.dart';
 
+import 'browser.dart';
 import 'engine.dart';
 
 void main() => runApp(const PrismApp());
@@ -70,7 +71,9 @@ class _HomePageState extends State<HomePage> {
 
   void _add() {
     final u = Uri.tryParse(urlCtrl.text.trim());
-    if (u == null || !(u.scheme == 'http' || u.scheme == 'https') || u.host.isEmpty) {
+    if (u == null ||
+        !(u.scheme == 'http' || u.scheme == 'https') ||
+        u.host.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('Нужна ссылка вида https://…')),
       );
@@ -81,10 +84,34 @@ class _HomePageState extends State<HomePage> {
     FocusScope.of(context).unfocus();
   }
 
+  void _openBrowser() {
+    final typed = urlCtrl.text.trim();
+    final start = typed.startsWith('http') ? typed : 'https://duckduckgo.com';
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => BrowserPage(
+          startUrl: start,
+          onDownload: (url, headers) =>
+              manager.add(url, connections, headers: headers),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('Prism Mobile')),
+      appBar: AppBar(
+        title: const Text('Prism Mobile'),
+        actions: [
+          IconButton(
+            tooltip: 'Браузер',
+            icon: const Icon(Icons.public),
+            onPressed: _openBrowser,
+          ),
+        ],
+      ),
       body: !ready
           ? const Center(child: CircularProgressIndicator())
           : Column(
@@ -221,7 +248,8 @@ class _Tile extends StatelessWidget {
                 borderRadius: BorderRadius.circular(3),
                 child: CustomPaint(
                   size: const Size(double.infinity, 12),
-                  painter: _SegmentMap(d, cs.surfaceContainerHighest, cs.primary, cs.error),
+                  painter: _SegmentMap(
+                      d, cs.surfaceContainerHighest, cs.primary, cs.error),
                 ),
               )
             else if (d.status == DlStatus.running)
@@ -265,7 +293,7 @@ class _Tile extends StatelessWidget {
   }
 }
 
-/// Полоса всего файла: закрашено то, что скачано. Упавшие сегменты — красным.
+/// Полоса всего файла: закрашено скачанное. Упавшие сегменты — красным.
 class _SegmentMap extends CustomPainter {
   _SegmentMap(this.d, this.bg, this.fg, this.bad);
 
