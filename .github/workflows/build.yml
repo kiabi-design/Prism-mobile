@@ -28,18 +28,34 @@ jobs:
           cache: true
       - name: Generate Android project
         run: flutter create --platforms=android --org com.prism --project-name prism_mobile .
+
+      - name: Upgrade Android Gradle Plugin and Gradle
+        run: |
+          # AGP 8.5.2 нужен для androidx.webkit (WebView)
+          perl -0pi -e 's/(com\.android\.application"?\)?\s*version\s*"?)[0-9.]+/${1}8.5.2/g' \
+            android/settings.gradle android/settings.gradle.kts android/build.gradle android/build.gradle.kts 2>/dev/null || true
+          mkdir -p android/gradle/wrapper
+          cat > android/gradle/wrapper/gradle-wrapper.properties << 'EOF'
+          distributionBase=GRADLE_USER_HOME
+          distributionPath=wrapper/dists
+          zipStoreBase=GRADLE_USER_HOME
+          zipStorePath=wrapper/dists
+          distributionUrl=https\://services.gradle.org/distributions/gradle-8.7-all.zip
+          EOF
+          echo "--- AGP version lines:"
+          grep -rn "com.android.application" android/settings.gradle* android/build.gradle* || true
+
       - name: Raise minSdk for WebView
         run: |
-          if [ -f android/app/build.gradle.kts ]; then
-            sed -i 's/minSdk = flutter.minSdkVersion/minSdk = 24/' android/app/build.gradle.kts
-          fi
-          if [ -f android/app/build.gradle ]; then
-            sed -i 's/minSdkVersion flutter.minSdkVersion/minSdkVersion 24/' android/app/build.gradle
-          fi
+          perl -pi -e 's/flutter\.minSdkVersion/24/g' \
+            android/app/build.gradle android/app/build.gradle.kts 2>/dev/null || true
+
       - name: Add INTERNET permission to manifest
         run: |
-          sed -i 's|<application|<uses-permission android:name="android.permission.INTERNET"/>\n    <application|' android/app/src/main/AndroidManifest.xml
+          perl -0pi -e 's|<application|<uses-permission android:name="android.permission.INTERNET"/>\n    <application|' \
+            android/app/src/main/AndroidManifest.xml
           grep -n "INTERNET" android/app/src/main/AndroidManifest.xml
+
       - run: flutter pub get
       - run: flutter build apk --release
       - uses: actions/upload-artifact@v4
