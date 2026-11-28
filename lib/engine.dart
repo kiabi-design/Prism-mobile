@@ -8,6 +8,7 @@ import 'package:path_provider/path_provider.dart';
 
 const int _unknownEnd = 1 << 62;
 const int _minSplit = 512 * 1024;
+const int _minSeg = 1 << 20;
 const int _maxRetries = 6;
 
 enum DlStatus { queued, running, paused, error, merging, done }
@@ -50,8 +51,8 @@ class Download extends ChangeNotifier {
   final String url;
   final Map<String, String> headers;
   String fileName;
-  final Directory base;
-  final Directory work;
+  Directory base; // папка для готового файла
+  final Directory work; // части и состояние (внутри приложения)
   int connections;
   int created;
   int total = -1;
@@ -87,6 +88,7 @@ class Download extends ChangeNotifier {
         'id': id,
         'url': url,
         'fileName': fileName,
+        'base': base.path,
         'connections': connections,
         'created': created,
         'total': total,
@@ -103,12 +105,13 @@ class Download extends ChangeNotifier {
       };
 
   factory Download.fromJson(
-      Map<String, dynamic> j, Directory base, Directory work) {
+      Map<String, dynamic> j, Directory fallbackBase, Directory work) {
+    final savedBase = j['base'];
     final d = Download(
       id: j['id'],
       url: j['url'],
       fileName: j['fileName'],
-      base: base,
+      base: savedBase is String ? Directory(savedBase) : fallbackBase,
       work: work,
       connections: j['connections'],
       headers: Map<String, String>.from((j['headers'] ?? {}) as Map),
@@ -185,6 +188,8 @@ class Download extends ChangeNotifier {
       final f = _part(s);
       if (await f.exists()) await f.delete();
     }
+    final tmp = File('${work.path}/$id.tmp');
+    if (await tmp.exists()) await tmp.delete();
     final j = File('${work.path}/$id.json');
     if (await j.exists()) await j.delete();
     if (deleteFile && savedPath != null) {
@@ -199,7 +204,7 @@ class Download extends ChangeNotifier {
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 20)
       ..autoUncompress = false
-      ..userAgent = 'Mozilla/5.0 (compatible; PrismMobile/0.2)';
+      ..userAgent = 'Mozilla/5.0 (compatible; PrismMobile/0.4)';
     _client = client;
     try {
       await work.create(recursive: true);
@@ -322,8 +327,7 @@ class Download extends ChangeNotifier {
           Segment(_nextSegId++, 0, total > 0 ? total - 1 : _unknownEnd));
       return;
     }
-    const minSeg = 1 << 20;
-    final n = math.max(1, math.min(connections, total ~/ minSeg));
+    final n = math.max(1, math.min(connections, total ~/ _minSeg));
     final size = (total / n).ceil();
     for (var i = 0; i < n; i++) {
       final s = i * size;
@@ -475,36 +479,56 @@ class Download extends ChangeNotifier {
     notifyListeners();
     final sorted = [...segments]..sort((a, b) => a.start.compareTo(b.start));
     final tmp = File('${work.path}/$id.tmp');
-    final out = tmp.openWrite();
+
+    // 1. Склеиваем части во временный файл внутри приложения.
     try {
-      for (final s in sorted) {
-        final need = s.end - s.start + 1;
-        final f = _part(s);
-        if (!await f.exists() || await f.length() < need) {
-          throw _Fatal('Часть ${s.id} повреждена. Нажмите ▶ для докачки.');
-        }
-        await out.addStream(f.openRead(0, need));
-      }
-      await out.close();
-    } catch (_) {
+      final out = tmp.openWrite();
       try {
+        for (final s in sorted) {
+          final need = s.end - s.start + 1;
+          final f = _part(s);
+          if (!await f.exists() || await f.length() < need) {
+            throw _Fatal('Часть ${s.id} повреждена. Нажмите ▶ для докачки.');
+          }
+          await out.addStream(f.openRead(0, need));
+        }
+      } finally {
         await out.close();
-      } catch (_) {}
+      }
+    } catch (_) {
       await loadProgress();
       rethrow;
     }
 
+    // 2. Копируем в выбранную папку. Части удаляем только после успеха,
+    //    поэтому при ошибке записи докачка не начинается с нуля.
+    File? target;
+    try {
+      target = await _freeTarget();
+      await tmp.copy(target.path);
+    } catch (_) {
+      if (target != null && await target.exists()) {
+        await target.delete();
+      }
+      throw _Fatal(
+          'Нет доступа к папке «${base.path}». Скачанное сохранено: выберите другую папку в настройках и нажмите ▶.');
+    }
+
+    savedPath = target.path;
+    await tmp.delete();
+    for (final s in segments) {
+      final f = _part(s);
+      if (await f.exists()) await f.delete();
+    }
+  }
+
+  Future<File> _freeTarget() async {
     var target = File('${base.path}/$fileName');
     var i = 1;
     while (await target.exists()) {
       target = File('${base.path}/${_suffixed(fileName, i++)}');
     }
-    await tmp.rename(target.path);
-    savedPath = target.path;
-    for (final s in segments) {
-      final f = _part(s);
-      if (await f.exists()) await f.delete();
-    }
+    return target;
   }
 
   static String _suffixed(String name, int n) {
@@ -517,15 +541,35 @@ class Download extends ChangeNotifier {
 
 class DownloadManager extends ChangeNotifier {
   final List<Download> items = [];
+  late Directory defaultDir;
   late Directory base;
   late Directory work;
 
-  Future<void> init() async {
-    Directory? dir;
-    if (Platform.isAndroid) dir = await getExternalStorageDirectory();
-    base = dir ?? await getApplicationDocumentsDirectory();
-    work = Directory('${base.path}/.prism');
+  /// Проверяет, что в папку можно писать.
+  static Future<bool> canWrite(Directory d) async {
+    try {
+      if (!await d.exists()) await d.create(recursive: true);
+      final f = File('${d.path}/.prism_probe');
+      await f.writeAsString('ok');
+      await f.delete();
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> init(String? preferredDir) async {
+    final docs = await getApplicationDocumentsDirectory();
+    work = Directory('${docs.path}/.prism');
     await work.create(recursive: true);
+
+    defaultDir = Platform.isAndroid
+        ? (await getExternalStorageDirectory() ?? docs)
+        : docs;
+    base = defaultDir;
+    if (preferredDir != null && await canWrite(Directory(preferredDir))) {
+      base = Directory(preferredDir);
+    }
 
     for (final e in work.listSync()) {
       if (e is File && e.path.endsWith('.json')) {
@@ -540,6 +584,15 @@ class DownloadManager extends ChangeNotifier {
     }
     items.sort((a, b) => b.created.compareTo(a.created));
     notifyListeners();
+  }
+
+  /// Меняет папку для новых загрузок. null — вернуть папку по умолчанию.
+  Future<bool> setBaseDir(String? path) async {
+    final d = path == null ? defaultDir : Directory(path);
+    if (!await canWrite(d)) return false;
+    base = d;
+    notifyListeners();
+    return true;
   }
 
   Download add(String url, int connections,
@@ -560,6 +613,8 @@ class DownloadManager extends ChangeNotifier {
     return d;
   }
 
+  /// Останавливает загрузку и удаляет её части.
+  /// deleteFile: true также удаляет уже готовый файл.
   Future<void> remove(Download d, {required bool deleteFile}) async {
     await d.pause();
     await d.wipe(deleteFile: deleteFile);
