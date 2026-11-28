@@ -28,7 +28,15 @@ jobs:
           cache: true
       - name: Generate Android project
         run: flutter create --platforms=android --org com.prism --project-name prism_mobile .
-      - name: Add INTERNET permission to release manifest
+      - name: Raise minSdk for WebView
+        run: |
+          if [ -f android/app/build.gradle.kts ]; then
+            sed -i 's/minSdk = flutter.minSdkVersion/minSdk = 24/' android/app/build.gradle.kts
+          fi
+          if [ -f android/app/build.gradle ]; then
+            sed -i 's/minSdkVersion flutter.minSdkVersion/minSdkVersion 24/' android/app/build.gradle
+          fi
+      - name: Add INTERNET permission to manifest
         run: |
           sed -i 's|<application|<uses-permission android:name="android.permission.INTERNET"/>\n    <application|' android/app/src/main/AndroidManifest.xml
           grep -n "INTERNET" android/app/src/main/AndroidManifest.xml
