@@ -60,6 +60,10 @@ class Download extends ChangeNotifier {
   String? note;
   double speed = 0;
 
+  /// Суммарное время активной загрузки по всем сессиям (мс).
+  int activeMs = 0;
+  DateTime? _sessionStart;
+
   HttpClient? _client;
   Timer? _ticker;
   Timer? _saveTimer;
@@ -76,7 +80,6 @@ class Download extends ChangeNotifier {
 
   bool get busy => status == DlStatus.running || status == DlStatus.checking;
   int get blockCount => hashes.length;
-  int get totalBlocks => hashes.length;
 
   int get doneBlocks {
     var n = 0;
@@ -86,11 +89,23 @@ class Download extends ChangeNotifier {
     return n;
   }
 
-  int get remainingBlocks => (totalBlocks - doneBlocks).clamp(0, totalBlocks);
-
-  int get activeBlocks => _inFlight.length;
-
   bool isInFlight(int i) => _inFlight.contains(i);
+
+  /// Сколько прошло времени активной загрузки (мс), включая текущую сессию.
+  int get elapsedMs {
+    final s = _sessionStart;
+    final cur = s == null ? 0 : DateTime.now().difference(s).inMilliseconds;
+    return activeMs + cur;
+  }
+
+  /// Оставшееся время в секундах. null, если скорость ещё не определена.
+  double? get etaSeconds {
+    if (status != DlStatus.running) return null;
+    if (total <= 0 || speed < 1) return null;
+    final left = total - downloaded;
+    if (left <= 0) return 0;
+    return left / speed;
+  }
 
   int blockLen(int i) => math.min(blockSize, total - i * blockSize);
   int _offsetOf(int i) => math.min(i * blockSize, total);
@@ -135,6 +150,7 @@ class Download extends ChangeNotifier {
         'error': error,
         'headers': headers,
         'expectedSha256': expectedSha256,
+        'activeMs': activeMs,
       };
 
   factory Download.fromJson(
@@ -159,7 +175,8 @@ class Download extends ChangeNotifier {
       ..hashes = List<String>.from(j['hashes'] as List)
       ..dataPath = j['dataPath'] as String?
       ..savedPath = j['savedPath'] as String?
-      ..error = j['error'] as String?;
+      ..error = j['error'] as String?
+      ..activeMs = (j['activeMs'] as int?) ?? 0;
     d.status = (st == DlStatus.done || st == DlStatus.error)
         ? st
         : DlStatus.paused;
@@ -236,6 +253,7 @@ class Download extends ChangeNotifier {
     _plainFinished = false;
     error = null;
     note = null;
+    activeMs = 0;
     status = DlStatus.paused;
     await _save();
     start();
@@ -333,6 +351,7 @@ class Download extends ChangeNotifier {
     _client = client;
     _givenUp.clear();
     _lastReceived = _received;
+    _sessionStart = DateTime.now();
     _ticker = Timer.periodic(const Duration(milliseconds: 500), _tick);
     try {
       await work.create(recursive: true);
@@ -371,6 +390,9 @@ class Download extends ChangeNotifier {
       _ticker = null;
       client.close(force: true);
       _client = null;
+      final s = _sessionStart;
+      if (s != null) activeMs += DateTime.now().difference(s).inMilliseconds;
+      _sessionStart = null;
       speed = 0;
       _runFuture = null;
       await _save();
@@ -714,6 +736,9 @@ class DownloadManager extends ChangeNotifier {
   late Directory base;
   late Directory work;
 
+  /// true, если загрузки идут в папку по умолчанию.
+  bool get usingDefault => base.path == defaultDir.path;
+
   /// Проверяет, что в папку можно писать.
   static Future<bool> canWrite(Directory d) async {
     try {
@@ -727,15 +752,27 @@ class DownloadManager extends ChangeNotifier {
     }
   }
 
+  /// Папка по умолчанию, которую всегда можно создать и которая видна пользователю.
+  /// iPhone / LiveContainer: Documents/Prism — видна в «Файлах» → Prism Mobile → Prism.
+  /// Android: внешняя папка приложения/Prism.
+  static Future<Directory> _makeDefault() async {
+    final docs = await getApplicationDocumentsDirectory();
+    if (Platform.isAndroid) {
+      final ext = await getExternalStorageDirectory();
+      return Directory('${(ext ?? docs).path}/Prism');
+    }
+    return Directory('${docs.path}/Prism');
+  }
+
   Future<void> init(String? preferredDir) async {
     final docs = await getApplicationDocumentsDirectory();
     work = Directory('${docs.path}/.prism');
     await work.create(recursive: true);
 
-    defaultDir = Platform.isAndroid
-        ? (await getExternalStorageDirectory() ?? docs)
-        : docs;
+    defaultDir = await _makeDefault();
+    await defaultDir.create(recursive: true);
     base = defaultDir;
+
     if (preferredDir != null && await canWrite(Directory(preferredDir))) {
       base = Directory(preferredDir);
     }
