@@ -11,6 +11,7 @@ permissions:
 
 env:
   FLUTTER_VERSION: '3.27.4'
+  ICON_URL: https://raw.githubusercontent.com/FortoGraphy/prism-download-manager/main/assets/brand/png/app-icon-256.png
 
 jobs:
   android:
@@ -26,12 +27,28 @@ jobs:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           channel: stable
           cache: true
+
       - name: Generate Android project
         run: flutter create --platforms=android --org com.prism --project-name prism_mobile .
 
+      - name: Fetch original Prism icon
+        run: |
+          mkdir -p assets
+          curl -fsSL "$ICON_URL" -o assets/icon.png
+          ls -la assets/icon.png
+
+      - name: Set app name (Android)
+        run: |
+          sed -i 's/android:label="[^"]*"/android:label="Prism"/' android/app/src/main/AndroidManifest.xml
+          grep -n 'android:label' android/app/src/main/AndroidManifest.xml
+
+      - run: flutter pub get
+
+      - name: Generate launcher icons (Android)
+        run: dart run flutter_launcher_icons
+
       - name: Upgrade Android Gradle Plugin and Gradle
         run: |
-          # AGP 8.5.2 нужен для androidx.webkit (WebView)
           perl -0pi -e 's/(com\.android\.application"?\)?\s*version\s*"?)[0-9.]+/${1}8.5.2/g' \
             android/settings.gradle android/settings.gradle.kts android/build.gradle android/build.gradle.kts 2>/dev/null || true
           mkdir -p android/gradle/wrapper
@@ -42,10 +59,9 @@ jobs:
           zipStorePath=wrapper/dists
           distributionUrl=https\://services.gradle.org/distributions/gradle-8.7-all.zip
           EOF
-          echo "--- AGP version lines:"
           grep -rn "com.android.application" android/settings.gradle* android/build.gradle* || true
 
-      - name: Raise minSdk for WebView
+      - name: Raise minSdk for WebView and file picker
         run: |
           perl -pi -e 's/flutter\.minSdkVersion/24/g' \
             android/app/build.gradle android/app/build.gradle.kts 2>/dev/null || true
@@ -56,8 +72,8 @@ jobs:
             android/app/src/main/AndroidManifest.xml
           grep -n "INTERNET" android/app/src/main/AndroidManifest.xml
 
-      - run: flutter pub get
       - run: flutter build apk --release
+
       - uses: actions/upload-artifact@v4
         with:
           name: prism-android-apk
@@ -72,20 +88,39 @@ jobs:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           channel: stable
           cache: true
+
       - name: Generate iOS project
         run: flutter create --platforms=ios --org com.prism --project-name prism_mobile .
-      - name: Make downloads visible in the Files app
+
+      - name: Fetch original Prism icon
+        run: |
+          mkdir -p assets
+          curl -fsSL "$ICON_URL" -o assets/icon.png
+          ls -la assets/icon.png
+
+      - name: Configure iOS app (name, Files access)
         run: |
           PL=ios/Runner/Info.plist
-          /usr/libexec/PlistBuddy -c "Add :UIFileSharingEnabled bool true" "$PL" || /usr/libexec/PlistBuddy -c "Set :UIFileSharingEnabled true" "$PL"
-          /usr/libexec/PlistBuddy -c "Add :LSSupportsOpeningDocumentsInPlace bool true" "$PL" || /usr/libexec/PlistBuddy -c "Set :LSSupportsOpeningDocumentsInPlace true" "$PL"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName Prism" "$PL" \
+            || /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string Prism" "$PL"
+          /usr/libexec/PlistBuddy -c "Add :UIFileSharingEnabled bool true" "$PL" \
+            || /usr/libexec/PlistBuddy -c "Set :UIFileSharingEnabled true" "$PL"
+          /usr/libexec/PlistBuddy -c "Add :LSSupportsOpeningDocumentsInPlace bool true" "$PL" \
+            || /usr/libexec/PlistBuddy -c "Set :LSSupportsOpeningDocumentsInPlace true" "$PL"
+
       - run: flutter pub get
+
+      - name: Generate launcher icons (iOS)
+        run: dart run flutter_launcher_icons
+
       - run: flutter build ios --release --no-codesign
+
       - name: Package unsigned IPA
         run: |
           mkdir -p Payload
           cp -R build/ios/iphoneos/Runner.app Payload/
           zip -qry prism-unsigned.ipa Payload
+
       - uses: actions/upload-artifact@v4
         with:
           name: prism-ios-ipa
