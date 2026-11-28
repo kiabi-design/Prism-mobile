@@ -290,24 +290,40 @@ class _Tile extends StatelessWidget {
   final Download d;
   final DownloadManager manager;
 
+  int _activeCount() {
+    var act = 0;
+    for (var i = 0; i < d.hashes.length; i++) {
+      if (d.isInFlight(i)) act++;
+    }
+    return act;
+  }
+
   String _status() {
-    final left = d.segments.where((s) => !s.complete).length;
+    final totalBlocks = d.blockCount;
+    final left = totalBlocks - d.doneBlocks;
     final pct = '${(d.progress * 100).toStringAsFixed(1)}%';
     switch (d.status) {
       case DlStatus.queued:
         return 'В очереди';
       case DlStatus.running:
-        final act = d.segments.where((s) => s.active).length;
+        final act = _activeCount();
         final size = d.total > 0
             ? '${fmtBytes(d.downloaded)} / ${fmtBytes(d.total)}'
             : fmtBytes(d.downloaded);
         return '$pct · $size · ${fmtBytes(d.speed.round())}/с · потоков: $act';
       case DlStatus.paused:
-        return 'Пауза · $pct · осталось сегментов: $left из ${d.segments.length}';
+        if (totalBlocks > 0) {
+          return 'Пауза · $pct · осталось блоков: $left из $totalBlocks';
+        }
+        return 'Пауза · $pct';
       case DlStatus.error:
-        return 'Ошибка: ${d.error ?? ''}\nОсталось сегментов: $left из ${d.segments.length}';
-      case DlStatus.merging:
-        return 'Сборка файла…';
+        final baseErr = 'Ошибка: ${d.error ?? ''}';
+        if (totalBlocks > 0) {
+          return '$baseErr\nОсталось блоков: $left из $totalBlocks';
+        }
+        return baseErr;
+      case DlStatus.checking:
+        return 'Проверка и сборка файла…';
       case DlStatus.done:
         return 'Готово · ${fmtBytes(d.total)}';
     }
@@ -362,7 +378,7 @@ class _Tile extends StatelessWidget {
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
-    final canCancel = d.status != DlStatus.merging && d.status != DlStatus.done;
+    final canCancel = d.status != DlStatus.checking && d.status != DlStatus.done;
 
     return Padding(
       padding: const EdgeInsets.only(bottom: 10),
@@ -377,7 +393,7 @@ class _Tile extends StatelessWidget {
               style: tt.titleMedium?.copyWith(fontWeight: FontWeight.w600),
             ),
             const SizedBox(height: 10),
-            if (d.status != DlStatus.done && d.total > 0)
+            if (d.status != DlStatus.done && d.total > 0 && d.ranges)
               ClipRRect(
                 borderRadius: BorderRadius.circular(4),
                 child: CustomPaint(
@@ -390,7 +406,8 @@ class _Tile extends StatelessWidget {
                   ),
                 ),
               )
-            else if (d.status == DlStatus.running)
+            else if (d.status == DlStatus.running ||
+                d.status == DlStatus.checking)
               const LinearProgressIndicator(),
             const SizedBox(height: 8),
             Text(_status(), style: tt.bodySmall),
@@ -423,11 +440,11 @@ class _Tile extends StatelessWidget {
                     icon: const Icon(Icons.close),
                     onPressed: () => _cancel(context),
                   ),
-                if (d.status == DlStatus.done || d.status == DlStatus.merging)
+                if (d.status == DlStatus.done || d.status == DlStatus.checking)
                   IconButton(
                     tooltip: 'Удалить',
                     icon: const Icon(Icons.delete_outline),
-                    onPressed: d.status == DlStatus.merging
+                    onPressed: d.status == DlStatus.checking
                         ? null
                         : () => _delete(context),
                   ),
@@ -440,7 +457,7 @@ class _Tile extends StatelessWidget {
   }
 }
 
-/// Полоса файла: закрашено скачанное, упавшие сегменты красным.
+/// Полоса файла: закрашено скачанное, активные блоки выделены.
 class _SegmentMap extends CustomPainter {
   _SegmentMap(this.d, this.bg, this.fg, this.bad);
 
@@ -452,22 +469,39 @@ class _SegmentMap extends CustomPainter {
   @override
   void paint(Canvas canvas, Size size) {
     final total = d.total;
-    if (total <= 0) return;
+    final count = d.hashes.length;
+    if (total <= 0 || count <= 0) return;
     final w = size.width;
     final h = size.height;
     canvas.drawRect(Rect.fromLTWH(0, 0, w, h), Paint()..color = bg);
-    for (final s in d.segments) {
-      final x0 = s.start / total * w;
-      final xp = s.pos.clamp(s.start, s.end + 1) / total * w;
-      final x1 = (s.end + 1) / total * w;
-      canvas.drawRect(Rect.fromLTRB(x0, 0, xp, h), Paint()..color = fg);
-      if (s.failed) {
-        canvas.drawRect(Rect.fromLTRB(xp, 0, x1, h), Paint()..color = bad);
+
+    var offset = 0;
+    for (var i = 0; i < count; i++) {
+      final len = d.blockLen(i);
+      final x0 = offset / total * w;
+      final x1 = (offset + len) / total * w;
+      final done = d.hashes[i].isNotEmpty;
+      final active = d.isInFlight(i);
+
+      if (done) {
+        canvas.drawRect(Rect.fromLTRB(x0, 0, x1, h), Paint()..color = fg);
+      } else if (active) {
+        canvas.drawRect(
+          Rect.fromLTRB(x0, 0, x1, h),
+          Paint()..color = fg.withValues(alpha: 0.35),
+        );
+      } else if (d.status == DlStatus.error) {
+        canvas.drawRect(
+          Rect.fromLTRB(x0, 0, x1, h),
+          Paint()..color = bad.withValues(alpha: 0.25),
+        );
       }
+
       canvas.drawRect(
         Rect.fromLTWH(x0, 0, 1, h),
-        Paint()..color = bg.withOpacity(0.9),
+        Paint()..color = bg.withValues(alpha: 0.9),
       );
+      offset += len;
     }
   }
 
