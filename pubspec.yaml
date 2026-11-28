@@ -1,7 +1,7 @@
 name: prism_mobile
 description: Prism — менеджер загрузок с сегментами и докачкой.
 publish_to: 'none'
-version: 0.4.0+4
+version: 0.4.1+5
 
 environment:
   sdk: '>=3.3.0 <4.0.0'
@@ -25,6 +25,5 @@ flutter:
 
 flutter_launcher_icons:
   android: true
-  ios: true
+  ios: false
   image_path: assets/icon.png
-  remove_alpha_ios: true
