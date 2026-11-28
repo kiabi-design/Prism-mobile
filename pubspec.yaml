@@ -1,7 +1,7 @@
 name: prism_mobile
-description: Менеджер загрузок с сегментами и докачкой только упавших частей.
+description: Prism — менеджер загрузок с сегментами и докачкой.
 publish_to: 'none'
-version: 0.3.0+3
+version: 0.4.0+4
 
 environment:
   sdk: '>=3.3.0 <4.0.0'
@@ -13,6 +13,18 @@ dependencies:
   share_plus: ^10.1.0
   webview_flutter: ^4.10.0
   shared_preferences: ^2.3.2
+  file_picker: ^8.1.2
+
+dev_dependencies:
+  flutter_launcher_icons: ^0.14.1
 
 flutter:
   uses-material-design: true
+  assets:
+    - assets/icon.png
+
+flutter_launcher_icons:
+  android: true
+  ios: true
+  image_path: assets/icon.png
+  remove_alpha_ios: true
