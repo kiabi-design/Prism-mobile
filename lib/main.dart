@@ -99,6 +99,13 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
+  void _openSettings() {
+    Navigator.push(
+      context,
+      MaterialPageRoute(builder: (_) => const BrowserSettingsPage()),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -109,6 +116,11 @@ class _HomePageState extends State<HomePage> {
             tooltip: 'Браузер',
             icon: const Icon(Icons.public),
             onPressed: _openBrowser,
+          ),
+          IconButton(
+            tooltip: 'Настройки браузера',
+            icon: const Icon(Icons.settings),
+            onPressed: _openSettings,
           ),
         ],
       ),
