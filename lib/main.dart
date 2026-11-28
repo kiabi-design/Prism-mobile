@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -8,7 +10,9 @@ import 'engine.dart';
 import 'settings.dart';
 import 'theme.dart';
 
-const String appVersion = '0.4.0';
+const String appVersion = '0.6.0';
+
+final RegExp _shaRe = RegExp(r'^[0-9a-f]{64}$');
 
 void main() => runApp(const PrismApp());
 
@@ -71,6 +75,54 @@ String fmtBytes(num b) {
   return '${v.toStringAsFixed(i == 0 ? 0 : 1)} ${u[i]}';
 }
 
+/// Время в виде ч:мм:сс или мм:сс. Для дней показывается количество часов.
+String fmtDuration(Duration d) {
+  final total = d.inSeconds < 0 ? 0 : d.inSeconds;
+  final h = total ~/ 3600;
+  final m = (total % 3600) ~/ 60;
+  final s = total % 60;
+  String two(int n) => n.toString().padLeft(2, '0');
+  return h > 0 ? '$h:${two(m)}:${two(s)}' : '${two(m)}:${two(s)}';
+}
+
+/// Понятная подпись папки вместо длинного системного пути.
+String folderLabel(DownloadManager m) {
+  if (m.usingDefault) {
+    return Platform.isAndroid
+        ? 'Prism (папка по умолчанию)'
+        : 'Файлы → Prism Mobile → Prism';
+  }
+  final parts = m.base.path.split('/').where((e) => e.isNotEmpty).toList();
+  if (parts.length <= 2) return m.base.path;
+  return '…/${parts.sublist(parts.length - 2).join('/')}';
+}
+
+Future<bool> _confirm(
+  BuildContext context,
+  String title,
+  String text,
+  String okLabel,
+) async {
+  final r = await showDialog<bool>(
+    context: context,
+    builder: (c) => AlertDialog(
+      title: Text(title),
+      content: Text(text),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(c, false),
+          child: const Text('Нет'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.pop(c, true),
+          child: Text(okLabel),
+        ),
+      ],
+    ),
+  );
+  return r == true;
+}
+
 // ---------- главный экран ----------
 
 class HomePage extends StatefulWidget {
@@ -85,6 +137,7 @@ class HomePage extends StatefulWidget {
 
 class _HomePageState extends State<HomePage> {
   final urlCtrl = TextEditingController();
+  final shaCtrl = TextEditingController();
 
   AppSettings get s => widget.settings;
   DownloadManager get m => widget.manager;
@@ -92,6 +145,7 @@ class _HomePageState extends State<HomePage> {
   @override
   void dispose() {
     urlCtrl.dispose();
+    shaCtrl.dispose();
     super.dispose();
   }
 
@@ -113,8 +167,18 @@ class _HomePageState extends State<HomePage> {
       _snack('Нужна ссылка вида https://…');
       return;
     }
-    m.add(u.toString(), s.connections);
+    final sha = shaCtrl.text.trim().toLowerCase();
+    if (sha.isNotEmpty && !_shaRe.hasMatch(sha)) {
+      _snack('SHA-256 — это 64 символа (0-9 и a-f)');
+      return;
+    }
+    m.add(
+      u.toString(),
+      s.connections,
+      expectedSha256: sha.isEmpty ? null : sha,
+    );
     urlCtrl.clear();
+    shaCtrl.clear();
     FocusScope.of(context).unfocus();
   }
 
@@ -212,7 +276,7 @@ class _HomePageState extends State<HomePage> {
             TextField(
               controller: urlCtrl,
               keyboardType: TextInputType.url,
-              textInputAction: TextInputAction.done,
+              textInputAction: TextInputAction.next,
               decoration: InputDecoration(
                 hintText: 'Вставьте ссылку на файл',
                 isDense: true,
@@ -223,6 +287,19 @@ class _HomePageState extends State<HomePage> {
                   tooltip: 'Вставить',
                   icon: const Icon(Icons.content_paste),
                   onPressed: _paste,
+                ),
+              ),
+            ),
+            const SizedBox(height: 8),
+            TextField(
+              controller: shaCtrl,
+              textInputAction: TextInputAction.done,
+              style: tt.bodySmall,
+              decoration: InputDecoration(
+                hintText: 'SHA-256 с сайта (необязательно)',
+                isDense: true,
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(14),
                 ),
               ),
               onSubmitted: (_) => _add(),
@@ -250,7 +327,7 @@ class _HomePageState extends State<HomePage> {
                 const SizedBox(width: 6),
                 Expanded(
                   child: Text(
-                    m.base.path,
+                    folderLabel(m),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: tt.bodySmall,
@@ -290,65 +367,68 @@ class _Tile extends StatelessWidget {
   final Download d;
   final DownloadManager manager;
 
-  int _activeCount() {
-    var act = 0;
-    for (var i = 0; i < d.hashes.length; i++) {
-      if (d.isInFlight(i)) act++;
+  String _size() {
+    return d.total > 0
+        ? '${fmtBytes(d.downloaded)} / ${fmtBytes(d.total)}'
+        : fmtBytes(d.downloaded);
+  }
+
+  /// Строка времени: сколько прошло и сколько осталось.
+  String _time() {
+    final elapsed = fmtDuration(Duration(milliseconds: d.elapsedMs));
+    switch (d.status) {
+      case DlStatus.running:
+        final eta = d.etaSeconds;
+        if (d.elapsedMs < 5000 || eta == null) {
+          return 'прошло $elapsed · осталось: считаю…';
+        }
+        return 'прошло $elapsed · осталось ~${fmtDuration(Duration(seconds: eta.round()))}';
+      case DlStatus.done:
+        return 'заняло $elapsed';
+      default:
+        return 'прошло $elapsed';
     }
-    return act;
   }
 
   String _status() {
-    final totalBlocks = d.blockCount;
-    final left = totalBlocks - d.doneBlocks;
     final pct = '${(d.progress * 100).toStringAsFixed(1)}%';
+    final blocks = d.blockCount > 0
+        ? ' · блоков ${d.doneBlocks} из ${d.blockCount}'
+        : '';
     switch (d.status) {
       case DlStatus.queued:
         return 'В очереди';
       case DlStatus.running:
-        final act = _activeCount();
-        final size = d.total > 0
-            ? '${fmtBytes(d.downloaded)} / ${fmtBytes(d.total)}'
-            : fmtBytes(d.downloaded);
-        return '$pct · $size · ${fmtBytes(d.speed.round())}/с · потоков: $act';
+        return '$pct · ${_size()}$blocks · ${fmtBytes(d.speed.round())}/с';
       case DlStatus.paused:
-        if (totalBlocks > 0) {
-          return 'Пауза · $pct · осталось блоков: $left из $totalBlocks';
-        }
-        return 'Пауза · $pct';
+        return 'Пауза · $pct$blocks';
       case DlStatus.error:
-        final baseErr = 'Ошибка: ${d.error ?? ''}';
-        if (totalBlocks > 0) {
-          return '$baseErr\nОсталось блоков: $left из $totalBlocks';
-        }
-        return baseErr;
+        return 'Ошибка: ${d.error ?? ''}$blocks';
       case DlStatus.checking:
-        return 'Проверка и сборка файла…';
+        return 'Проверка…';
       case DlStatus.done:
         return 'Готово · ${fmtBytes(d.total)}';
     }
   }
 
-  Future<void> _cancel(BuildContext context) async {
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (c) => AlertDialog(
-        title: const Text('Отменить загрузку?'),
-        content:
-            const Text('Скачанные части будут удалены. Файл не сохранится.'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(c, false),
-            child: const Text('Нет'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(c, true),
-            child: const Text('Да, отменить'),
-          ),
-        ],
-      ),
+  Future<void> _restart(BuildContext context) async {
+    final ok = await _confirm(
+      context,
+      'Начать заново?',
+      'Скачанное по этой загрузке будет удалено, загрузка пойдёт с нуля.',
+      'Да, заново',
     );
-    if (ok == true) await manager.remove(d, deleteFile: false);
+    if (ok) await d.restart();
+  }
+
+  Future<void> _cancel(BuildContext context) async {
+    final ok = await _confirm(
+      context,
+      'Отменить загрузку?',
+      'Скачанные блоки будут удалены. Файл не сохранится.',
+      'Да, отменить',
+    );
+    if (ok) await manager.remove(d, deleteFile: false);
   }
 
   Future<void> _delete(BuildContext context) async {
@@ -378,7 +458,7 @@ class _Tile extends StatelessWidget {
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
-    final canCancel = d.status != DlStatus.checking && d.status != DlStatus.done;
+    final extra = d.note;
 
     return Padding(
       padding: const EdgeInsets.only(bottom: 10),
@@ -393,24 +473,32 @@ class _Tile extends StatelessWidget {
               style: tt.titleMedium?.copyWith(fontWeight: FontWeight.w600),
             ),
             const SizedBox(height: 10),
-            if (d.status != DlStatus.done && d.total > 0 && d.ranges)
+            if (d.total > 0)
               ClipRRect(
                 borderRadius: BorderRadius.circular(4),
                 child: CustomPaint(
                   size: const Size(double.infinity, 10),
-                  painter: _SegmentMap(
+                  painter: _BlockMap(
                     d,
                     cs.surfaceContainerHighest,
                     cs.primary,
-                    cs.error,
+                    cs.tertiary,
                   ),
                 ),
               )
-            else if (d.status == DlStatus.running ||
-                d.status == DlStatus.checking)
+            else if (d.status == DlStatus.running)
               const LinearProgressIndicator(),
             const SizedBox(height: 8),
             Text(_status(), style: tt.bodySmall),
+            const SizedBox(height: 2),
+            Text(
+              _time(),
+              style: tt.bodySmall?.copyWith(color: cs.primary),
+            ),
+            if (extra != null) ...[
+              const SizedBox(height: 2),
+              Text(extra, style: tt.bodySmall),
+            ],
             Row(
               mainAxisAlignment: MainAxisAlignment.end,
               children: [
@@ -420,13 +508,23 @@ class _Tile extends StatelessWidget {
                     icon: const Icon(Icons.pause),
                     onPressed: d.pause,
                   ),
-                if (d.status == DlStatus.paused ||
-                    d.status == DlStatus.error ||
-                    d.status == DlStatus.queued)
+                if (!d.busy && d.status != DlStatus.done)
                   IconButton(
                     tooltip: 'Продолжить',
                     icon: const Icon(Icons.play_arrow),
                     onPressed: d.start,
+                  ),
+                if (!d.busy && d.blockCount > 0)
+                  IconButton(
+                    tooltip: 'Проверить блоки',
+                    icon: const Icon(Icons.verified_outlined),
+                    onPressed: d.verify,
+                  ),
+                if (!d.busy)
+                  IconButton(
+                    tooltip: 'Заново',
+                    icon: const Icon(Icons.restart_alt),
+                    onPressed: () => _restart(context),
                   ),
                 if (d.status == DlStatus.done && d.savedPath != null)
                   IconButton(
@@ -434,19 +532,17 @@ class _Tile extends StatelessWidget {
                     icon: const Icon(Icons.ios_share),
                     onPressed: () => Share.shareXFiles([XFile(d.savedPath!)]),
                   ),
-                if (canCancel)
+                if (!d.busy && d.status != DlStatus.done)
                   IconButton(
                     tooltip: 'Отмена',
                     icon: const Icon(Icons.close),
                     onPressed: () => _cancel(context),
                   ),
-                if (d.status == DlStatus.done || d.status == DlStatus.checking)
+                if (!d.busy && d.status == DlStatus.done)
                   IconButton(
                     tooltip: 'Удалить',
                     icon: const Icon(Icons.delete_outline),
-                    onPressed: d.status == DlStatus.checking
-                        ? null
-                        : () => _delete(context),
+                    onPressed: () => _delete(context),
                   ),
               ],
             ),
@@ -457,56 +553,47 @@ class _Tile extends StatelessWidget {
   }
 }
 
-/// Полоса файла: закрашено скачанное, активные блоки выделены.
-class _SegmentMap extends CustomPainter {
-  _SegmentMap(this.d, this.bg, this.fg, this.bad);
+/// Полоса файла: каждый блок — ячейка. Готовые блоки закрашены,
+/// блоки в загрузке — вторым цветом. Для серверов без Range — просто прогресс.
+class _BlockMap extends CustomPainter {
+  _BlockMap(this.d, this.bg, this.fg, this.busyColor);
 
   final Download d;
   final Color bg;
   final Color fg;
-  final Color bad;
+  final Color busyColor;
 
   @override
   void paint(Canvas canvas, Size size) {
-    final total = d.total;
-    final count = d.hashes.length;
-    if (total <= 0 || count <= 0) return;
     final w = size.width;
     final h = size.height;
     canvas.drawRect(Rect.fromLTWH(0, 0, w, h), Paint()..color = bg);
 
-    var offset = 0;
-    for (var i = 0; i < count; i++) {
-      final len = d.blockLen(i);
-      final x0 = offset / total * w;
-      final x1 = (offset + len) / total * w;
-      final done = d.hashes[i].isNotEmpty;
-      final active = d.isInFlight(i);
-
-      if (done) {
-        canvas.drawRect(Rect.fromLTRB(x0, 0, x1, h), Paint()..color = fg);
-      } else if (active) {
-        canvas.drawRect(
-          Rect.fromLTRB(x0, 0, x1, h),
-          Paint()..color = fg.withValues(alpha: 0.35),
-        );
-      } else if (d.status == DlStatus.error) {
-        canvas.drawRect(
-          Rect.fromLTRB(x0, 0, x1, h),
-          Paint()..color = bad.withValues(alpha: 0.25),
-        );
+    if (d.hashes.isEmpty) {
+      if (d.total > 0) {
+        final f = (d.downloaded / d.total).clamp(0.0, 1.0).toDouble();
+        canvas.drawRect(Rect.fromLTWH(0, 0, w * f, h), Paint()..color = fg);
       }
+      return;
+    }
 
-      canvas.drawRect(
-        Rect.fromLTWH(x0, 0, 1, h),
-        Paint()..color = bg.withValues(alpha: 0.9),
-      );
-      offset += len;
+    final n = d.hashes.length;
+    final cw = w / n;
+    final drawW = cw < 1 ? 1.0 : cw;
+    final pDone = Paint()..color = fg;
+    final pBusy = Paint()..color = busyColor;
+    for (var i = 0; i < n; i++) {
+      final x = i * cw;
+      if (d.hashes[i].isNotEmpty) {
+        canvas.drawRect(Rect.fromLTWH(x, 0, drawW, h), pDone);
+      } else if (d.isInFlight(i)) {
+        canvas.drawRect(Rect.fromLTWH(x, 0, drawW, h), pBusy);
+      }
     }
   }
 
   @override
-  bool shouldRepaint(covariant _SegmentMap old) => true;
+  bool shouldRepaint(covariant _BlockMap old) => true;
 }
 
 // ---------- настройки ----------
@@ -533,7 +620,9 @@ class SettingsPage extends StatelessWidget {
       messenger.showSnackBar(const SnackBar(content: Text('Папка выбрана')));
     } else {
       messenger.showSnackBar(const SnackBar(
-        content: Text('Нет доступа к этой папке. Выберите другую.'),
+        content: Text(
+          'Нет доступа к этой папке. Рекомендуется папка по умолчанию.',
+        ),
       ));
     }
   }
@@ -652,36 +741,26 @@ class SettingsPage extends StatelessWidget {
                       contentPadding: EdgeInsets.zero,
                       leading: const Icon(Icons.folder_outlined),
                       title: const Text('Папка для готовых файлов'),
-                      subtitle: Text(
-                        manager.base.path,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                      ),
+                      subtitle: Text(folderLabel(manager)),
                       trailing: FilledButton.tonal(
                         onPressed: () => _pickFolder(context),
                         child: const Text('Выбрать'),
                       ),
                     ),
-                    if (settings.downloadDir != null)
+                    if (!manager.usingDefault)
                       TextButton.icon(
                         onPressed: _resetFolder,
                         icon: const Icon(Icons.restore),
                         label: const Text('Вернуть папку по умолчанию'),
                       ),
+                    const SizedBox(height: 4),
+                    Text(
+                      'Внешние папки на iPhone и в LiveContainer могут не '
+                      'работать. Если загрузки не сохраняются, верните папку '
+                      'по умолчанию.',
+                      style: tt.bodySmall,
+                    ),
                   ],
-                ),
-              ),
-              _section(tt, cs, 'Браузер'),
-              Glass(
-                child: SwitchListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text('Открывать всплывающие вкладки в фоне'),
-                  subtitle: const Text(
-                    'Реклама откроется тихо. Ссылки, которые сайт откроет сам, '
-                    'тоже уйдут в фон: их можно найти в списке вкладок.',
-                  ),
-                  value: settings.bgPopups,
-                  onChanged: (v) => settings.setBgPopups(v),
                 ),
               ),
               _section(tt, cs, 'О приложении'),
