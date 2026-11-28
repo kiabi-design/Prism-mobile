@@ -15,6 +15,25 @@ final RegExp fileLinkRe = RegExp(
 const String _bgPopupsKey = 'browser_background_popups';
 const int _maxTabs = 30;
 
+/// Разбор строки адреса, как в JetBird:
+/// 1) полная ссылка http(s) открывается как есть;
+/// 2) строка без пробелов с точкой (example.com) получает https://;
+/// 3) всё остальное (например, superpsx) уходит в поиск Google.
+Uri resolveBrowserInput(String input) {
+  final t = input.trim();
+  if (t.startsWith('http://') || t.startsWith('https://')) {
+    final u = Uri.tryParse(t);
+    if (u != null && u.host.isNotEmpty) return u;
+  }
+  if (!t.contains(' ') && t.contains('.') && !t.contains('://')) {
+    final u = Uri.tryParse('https://$t');
+    if (u != null && u.host.isNotEmpty) return u;
+  }
+  return Uri.parse(
+    'https://www.google.com/search?q=${Uri.encodeQueryComponent(t)}',
+  );
+}
+
 /// Скрипт страницы: window.open не открывает нативное окно, а сообщает адрес в Dart.
 /// Ссылки с target=_blank переписываются на _self.
 const String _guardJs = r'''
@@ -120,7 +139,10 @@ class _BrowserPageState extends State<BrowserPage> {
   void initState() {
     super.initState();
     final start = (widget.startUrl ?? '').trim();
-    final first = _makeTab(start.isEmpty ? null : start, openedBySite: false);
+    final first = _makeTab(
+      start.isEmpty ? null : resolveBrowserInput(start).toString(),
+      openedBySite: false,
+    );
     _tabs.add(first);
     _addr.text = first.url;
     loadBackgroundPopups().then((v) {
@@ -302,23 +324,17 @@ class _BrowserPageState extends State<BrowserPage> {
     _addr.text = _cur.url;
   }
 
+  /// Ввод из адресной строки: адрес или поиск.
   void _go(String input) {
-    var t = input.trim();
+    final t = input.trim();
     if (t.isEmpty) return;
-    if (!t.contains('://')) t = 'https://$t';
+    final url = resolveBrowserInput(t);
     final tab = _cur;
-    Uri? u;
-    try {
-      u = Uri.parse(t);
-    } catch (_) {}
-    if (u == null) {
-      _snack('Неверный адрес');
-      return;
-    }
     tab.loaded = true;
     tab.error = null;
-    tab.url = t;
-    tab.controller.loadRequest(u);
+    tab.url = url.toString();
+    _addr.text = url.toString();
+    tab.controller.loadRequest(url);
     _refresh();
   }
 
@@ -535,7 +551,7 @@ class _BrowserPageState extends State<BrowserPage> {
         ),
         if (!t.loaded)
           _overlay(const Text(
-            'Введите адрес выше, чтобы открыть страницу',
+            'Введите адрес или запрос выше',
             textAlign: TextAlign.center,
           )),
         if (t.error != null)
@@ -594,10 +610,10 @@ class _BrowserPageState extends State<BrowserPage> {
         appBar: AppBar(
           title: TextField(
             controller: _addr,
-            keyboardType: TextInputType.url,
+            keyboardType: TextInputType.webSearch,
             textInputAction: TextInputAction.go,
             decoration: const InputDecoration(
-              hintText: 'Адрес сайта',
+              hintText: 'Поиск или адрес',
               border: InputBorder.none,
               isDense: true,
             ),
