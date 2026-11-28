@@ -15,9 +15,8 @@ final RegExp fileLinkRe = RegExp(
 const String _bgPopupsKey = 'browser_background_popups';
 const int _maxTabs = 30;
 
-/// Скрипт, который живёт на каждой странице:
-/// - window.open не открывает нативное окно, а сообщает адрес в Dart;
-/// - ссылки с target=_blank открываются в той же вкладке.
+/// Скрипт страницы: window.open не открывает нативное окно, а сообщает адрес в Dart.
+/// Ссылки с target=_blank переписываются на _self.
 const String _guardJs = r'''
 (function () {
   if (window.__prismGuard) return;
@@ -81,8 +80,10 @@ class BrowserTab {
   String url;
   final bool openedBySite;
   final int? openerId;
+  bool loaded = false;
   double loading = 0;
   String ua = '';
+  String? error;
 }
 
 class FoundLink {
@@ -94,11 +95,12 @@ class FoundLink {
 class BrowserPage extends StatefulWidget {
   const BrowserPage({
     super.key,
-    required this.startUrl,
+    this.startUrl,
     required this.onDownload,
   });
 
-  final String startUrl;
+  /// null или пусто — браузер открывается пустым, адрес вводится вручную.
+  final String? startUrl;
   final void Function(String url, Map<String, String> headers) onDownload;
 
   @override
@@ -117,8 +119,10 @@ class _BrowserPageState extends State<BrowserPage> {
   @override
   void initState() {
     super.initState();
-    _tabs.add(_makeTab(widget.startUrl, openedBySite: false));
-    _addr.text = widget.startUrl;
+    final start = (widget.startUrl ?? '').trim();
+    final first = _makeTab(start.isEmpty ? null : start, openedBySite: false);
+    _tabs.add(first);
+    _addr.text = first.url;
     loadBackgroundPopups().then((v) {
       if (mounted) _bgPopups = v;
     });
@@ -137,7 +141,7 @@ class _BrowserPageState extends State<BrowserPage> {
   bool _isCur(BrowserTab t) => _tabs.isNotEmpty && identical(_cur, t);
 
   BrowserTab _makeTab(
-    String url, {
+    String? url, {
     int? openerId,
     required bool openedBySite,
   }) {
@@ -155,21 +159,39 @@ class _BrowserPageState extends State<BrowserPage> {
         },
         onPageStarted: (u) {
           tab.url = u;
+          tab.error = null;
           if (_isCur(tab)) _addr.text = u;
-          _injectGuard(tab);
           _refresh();
         },
         onPageFinished: (u) async {
           tab.url = u;
           tab.loading = 0;
           if (_isCur(tab)) _addr.text = u;
-          _injectGuard(tab);
+          await _injectGuard(tab);
           try {
             tab.ua = await _jsString(tab.controller, 'navigator.userAgent');
           } catch (_) {}
           _refresh();
         },
+        onWebResourceError: (err) {
+          if (err.isForMainFrame ?? false) {
+            tab.loading = 0;
+            tab.error = err.description;
+            _refresh();
+          }
+        },
         onNavigationRequest: (req) {
+          final u = Uri.tryParse(req.url);
+          if (u == null) return NavigationDecision.prevent;
+          final scheme = u.scheme;
+          if (scheme != 'http' &&
+              scheme != 'https' &&
+              scheme != 'about' &&
+              scheme != 'data' &&
+              scheme != 'blob') {
+            // intent:// и другие внешние схемы в браузере не открываем.
+            return NavigationDecision.prevent;
+          }
           if (req.isMainFrame && fileLinkRe.hasMatch(req.url)) {
             _askDownload(req.url, referer: tab.url, ua: tab.ua);
             return NavigationDecision.prevent;
@@ -181,11 +203,18 @@ class _BrowserPageState extends State<BrowserPage> {
     tab = BrowserTab(
       id: _nextId++,
       controller: c,
-      url: url,
+      url: url ?? '',
       openedBySite: openedBySite,
       openerId: openerId,
     );
-    c.loadRequest(Uri.parse(url));
+    if (url != null && url.isNotEmpty) {
+      tab.loaded = true;
+      try {
+        c.loadRequest(Uri.parse(url));
+      } catch (e) {
+        tab.error = 'Неверный адрес: $url';
+      }
+    }
     return tab;
   }
 
@@ -215,14 +244,11 @@ class _BrowserPageState extends State<BrowserPage> {
 
     final byUser = data['user'] == true;
     if (byUser) {
-      // Пользователь сам нажал ссылку: открываем обычной вкладкой.
       _openTab(abs.toString(), opener: opener, openedBySite: false, focus: true);
     } else if (_bgPopups) {
-      // Сайт открыл вкладку сам, настройка включена: тихо в фон.
       _openTab(abs.toString(), opener: opener, openedBySite: true, focus: false);
       _snack('Фоновая вкладка открыта сайтом');
     } else {
-      // Сайт открыл вкладку сам: показываем её с жёлтой полосой.
       _openTab(abs.toString(), opener: opener, openedBySite: true, focus: true);
     }
   }
@@ -279,13 +305,28 @@ class _BrowserPageState extends State<BrowserPage> {
   void _go(String input) {
     var t = input.trim();
     if (t.isEmpty) return;
-    if (!t.startsWith('http://') && !t.startsWith('https://')) {
-      t = 'https://$t';
+    if (!t.contains('://')) t = 'https://$t';
+    final tab = _cur;
+    Uri? u;
+    try {
+      u = Uri.parse(t);
+    } catch (_) {}
+    if (u == null) {
+      _snack('Неверный адрес');
+      return;
     }
-    _cur.controller.loadRequest(Uri.parse(t));
+    tab.loaded = true;
+    tab.error = null;
+    tab.url = t;
+    tab.controller.loadRequest(u);
+    _refresh();
   }
 
   Future<void> _scan() async {
+    if (!_cur.loaded) {
+      _snack('Сначала откройте страницу');
+      return;
+    }
     const js = r'''
 (function () {
   var out = [];
@@ -374,12 +415,12 @@ class _BrowserPageState extends State<BrowserPage> {
                 leading: Icon(
                     t.openedBySite ? Icons.campaign_outlined : Icons.tab),
                 title: Text(
-                  t.url,
+                  t.url.isEmpty ? 'Пустая вкладка' : t.url,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                 ),
-                subtitle: Text(
-                    t.openedBySite ? 'Открыта сайтом' : 'Открыта вами'),
+                subtitle:
+                    Text(t.openedBySite ? 'Открыта сайтом' : 'Открыта вами'),
                 trailing: IconButton(
                   tooltip: 'Закрыть',
                   icon: const Icon(Icons.close),
@@ -399,7 +440,8 @@ class _BrowserPageState extends State<BrowserPage> {
     );
   }
 
-  void _askDownload(String url, {required String referer, required String ua}) {
+  void _askDownload(String url,
+      {required String referer, required String ua}) {
     showDialog(
       context: context,
       builder: (dCtx) => AlertDialog(
@@ -463,6 +505,75 @@ class _BrowserPageState extends State<BrowserPage> {
     );
   }
 
+  Widget _overlay(Widget child) {
+    return Positioned.fill(
+      child: ColoredBox(
+        color: Theme.of(context).scaffoldBackgroundColor,
+        child: Center(
+          child: Padding(
+            padding: const EdgeInsets.all(24),
+            child: child,
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _content() {
+    final t = _cur;
+    return Stack(
+      children: [
+        IndexedStack(
+          index: _active,
+          children: [
+            for (final x in _tabs)
+              WebViewWidget(
+                key: ValueKey(x.id),
+                controller: x.controller,
+              ),
+          ],
+        ),
+        if (!t.loaded)
+          _overlay(const Text(
+            'Введите адрес выше, чтобы открыть страницу',
+            textAlign: TextAlign.center,
+          )),
+        if (t.error != null)
+          _overlay(Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(Icons.wifi_off, size: 48),
+              const SizedBox(height: 12),
+              const Text(
+                'Не удалось открыть страницу',
+                style: TextStyle(fontWeight: FontWeight.w600),
+              ),
+              const SizedBox(height: 8),
+              Text(
+                t.error!,
+                textAlign: TextAlign.center,
+                maxLines: 4,
+                overflow: TextOverflow.ellipsis,
+              ),
+              const SizedBox(height: 16),
+              FilledButton(
+                onPressed: () {
+                  t.error = null;
+                  if (t.loaded) {
+                    t.controller.reload();
+                  } else {
+                    t.controller.loadRequest(Uri.parse(t.url));
+                  }
+                  _refresh();
+                },
+                child: const Text('Повторить'),
+              ),
+            ],
+          )),
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return PopScope(
@@ -486,6 +597,7 @@ class _BrowserPageState extends State<BrowserPage> {
             keyboardType: TextInputType.url,
             textInputAction: TextInputAction.go,
             decoration: const InputDecoration(
+              hintText: 'Адрес сайта',
               border: InputBorder.none,
               isDense: true,
             ),
@@ -508,7 +620,9 @@ class _BrowserPageState extends State<BrowserPage> {
             IconButton(
               tooltip: 'Обновить',
               icon: const Icon(Icons.refresh),
-              onPressed: () => _cur.controller.reload(),
+              onPressed: () {
+                if (_cur.loaded) _cur.controller.reload();
+              },
             ),
           ],
           bottom: (_cur.loading > 0 && _cur.loading < 1)
@@ -521,62 +635,9 @@ class _BrowserPageState extends State<BrowserPage> {
         body: Column(
           children: [
             if (_cur.openedBySite) _siteBanner(),
-            Expanded(
-              child: IndexedStack(
-                index: _active,
-                children: [
-                  for (final t in _tabs)
-                    WebViewWidget(
-                      key: ValueKey(t.id),
-                      controller: t.controller,
-                    ),
-                ],
-              ),
-            ),
+            Expanded(child: _content()),
           ],
         ),
-      ),
-    );
-  }
-}
-
-class BrowserSettingsPage extends StatefulWidget {
-  const BrowserSettingsPage({super.key});
-
-  @override
-  State<BrowserSettingsPage> createState() => _BrowserSettingsPageState();
-}
-
-class _BrowserSettingsPageState extends State<BrowserSettingsPage> {
-  bool _bg = false;
-
-  @override
-  void initState() {
-    super.initState();
-    loadBackgroundPopups().then((v) {
-      if (mounted) setState(() => _bg = v);
-    });
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(title: const Text('Настройки браузера')),
-      body: ListView(
-        children: [
-          SwitchListTile(
-            title: const Text('Открывать всплывающие вкладки в фоне'),
-            subtitle: const Text(
-              'Реклама откроется тихо. Ссылки, которые сайт откроет сам, '
-              'тоже уйдут в фон: их можно найти в списке вкладок.',
-            ),
-            value: _bg,
-            onChanged: (v) async {
-              setState(() => _bg = v);
-              await saveBackgroundPopups(v);
-            },
-          ),
-        ],
       ),
     );
   }
