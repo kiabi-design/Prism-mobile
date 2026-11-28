@@ -120,7 +120,7 @@ class _HomePageState extends State<HomePage> {
 
   void _openBrowser() {
     final typed = urlCtrl.text.trim();
-    final start = typed.startsWith('http') ? typed : 'https://duckduckgo.com';
+    final start = typed.startsWith('http') ? typed : null;
     Navigator.push(
       context,
       MaterialPageRoute(
@@ -245,7 +245,8 @@ class _HomePageState extends State<HomePage> {
             const SizedBox(height: 10),
             Row(
               children: [
-                Icon(Icons.folder_outlined, size: 18, color: cs.onSurfaceVariant),
+                Icon(Icons.folder_outlined,
+                    size: 18, color: cs.onSurfaceVariant),
                 const SizedBox(width: 6),
                 Expanded(
                   child: Text(
@@ -270,24 +271,8 @@ class _HomePageState extends State<HomePage> {
   }
 
   Widget _list(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-    final tt = Theme.of(context).textTheme;
     if (m.items.isEmpty) {
-      return Center(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(Icons.blur_on, size: 64, color: cs.primary.withOpacity(0.7)),
-            const SizedBox(height: 12),
-            Text('Загрузок пока нет', style: tt.titleMedium),
-            const SizedBox(height: 4),
-            Text(
-              'Вставьте ссылку выше или откройте браузер',
-              style: tt.bodySmall,
-            ),
-          ],
-        ),
-      );
+      return const SizedBox.shrink();
     }
     return ListView.builder(
       padding: const EdgeInsets.fromLTRB(12, 6, 12, 24),
@@ -333,7 +318,8 @@ class _Tile extends StatelessWidget {
       context: context,
       builder: (c) => AlertDialog(
         title: const Text('Отменить загрузку?'),
-        content: const Text('Скачанные части будут удалены. Файл не сохранится.'),
+        content:
+            const Text('Скачанные части будут удалены. Файл не сохранится.'),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(c, false),
@@ -528,7 +514,8 @@ class SettingsPage extends StatelessWidget {
       padding: const EdgeInsets.fromLTRB(4, 16, 4, 8),
       child: Text(
         text,
-        style: tt.titleSmall?.copyWith(color: cs.primary, fontWeight: FontWeight.w600),
+        style: tt.titleSmall
+            ?.copyWith(color: cs.primary, fontWeight: FontWeight.w600),
       ),
     );
   }
@@ -654,8 +641,7 @@ class SettingsPage extends StatelessWidget {
               Glass(
                 child: SwitchListTile(
                   contentPadding: EdgeInsets.zero,
-                  title:
-                      const Text('Открывать всплывающие вкладки в фоне'),
+                  title: const Text('Открывать всплывающие вкладки в фоне'),
                   subtitle: const Text(
                     'Реклама откроется тихо. Ссылки, которые сайт откроет сам, '
                     'тоже уйдут в фон: их можно найти в списке вкладок.',
