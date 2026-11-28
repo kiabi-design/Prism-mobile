@@ -34,34 +34,48 @@ Uri resolveBrowserInput(String input) {
   );
 }
 
-/// Скрипт страницы: window.open не открывает нативное окно, а сообщает адрес в Dart.
-/// Ссылки с target=_blank переписываются на _self.
+/// Домен без поддоменов: www.example.com -> example.com.
+String _baseHost(String host) {
+  final p = host.toLowerCase().split('.');
+  if (p.length <= 2) return host.toLowerCase();
+  return p.sublist(p.length - 2).join('.');
+}
+
+/// Скрипт страницы.
+/// - window.open не открывает окно, а сообщает адрес в Dart (тип popup).
+/// - клик по ссылке сообщает адрес в Dart (тип link), чтобы отличать
+///   переход, который выбрал пользователь, от перехода, который сделал сайт.
+/// - ссылка target=_blank на другой сайт блокируется и считается popup.
+/// - ссылка target=_blank на том же сайте открывается в текущей вкладке.
 const String _guardJs = r'''
 (function () {
   if (window.__prismGuard) return;
   window.__prismGuard = true;
   window.open = function (u) {
-    var user = !!(navigator.userActivation && navigator.userActivation.isActive);
     try {
-      PrismPopup.postMessage(JSON.stringify({ url: String(u || ''), user: user }));
+      PrismPopup.postMessage(JSON.stringify({ type: 'popup', url: String(u || '') }));
     } catch (e) {}
     return null;
   };
-  function sameTab() {
-    document.querySelectorAll('a[target]').forEach(function (a) {
-      if (a.target && a.target !== '_self') a.target = '_self';
-    });
-  }
-  sameTab();
-  try {
-    new MutationObserver(sameTab).observe(document.documentElement, {
-      childList: true,
-      subtree: true,
-    });
-  } catch (e) {}
   document.addEventListener('click', function (e) {
-    var a = e.target && e.target.closest ? e.target.closest('a[target]') : null;
-    if (a && a.target !== '_self') a.target = '_self';
+    var a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
+    if (!a) return;
+    var href = a.href;
+    var cross = false;
+    try { cross = new URL(href).hostname !== location.hostname; } catch (err) {}
+    if (a.target === '_blank') {
+      if (cross) {
+        e.preventDefault();
+        try {
+          PrismPopup.postMessage(JSON.stringify({ type: 'popup', url: href }));
+        } catch (err) {}
+        return;
+      }
+      a.target = '_self';
+    }
+    try {
+      PrismPopup.postMessage(JSON.stringify({ type: 'link', url: href }));
+    } catch (err) {}
   }, true);
 })();
 ''';
@@ -103,6 +117,13 @@ class BrowserTab {
   double loading = 0;
   String ua = '';
   String? error;
+
+  /// true, когда загрузку начал пользователь (адрес, поиск, открыто по его выбору).
+  /// В это время переходы не блокируются, чтобы работали редиректы.
+  bool trusted = false;
+
+  /// Ссылки, по которым пользователь нажал, и время клика (мс).
+  final Map<String, int> clickedLinks = {};
 }
 
 class FoundLink {
@@ -130,7 +151,6 @@ class _BrowserPageState extends State<BrowserPage> {
   final List<BrowserTab> _tabs = [];
   int _active = 0;
   int _nextId = 1;
-  bool _bgPopups = false;
   final _addr = TextEditingController();
 
   BrowserTab get _cur => _tabs[_active];
@@ -145,9 +165,6 @@ class _BrowserPageState extends State<BrowserPage> {
     );
     _tabs.add(first);
     _addr.text = first.url;
-    loadBackgroundPopups().then((v) {
-      if (mounted) _bgPopups = v;
-    });
   }
 
   @override
@@ -172,7 +189,7 @@ class _BrowserPageState extends State<BrowserPage> {
       ..setJavaScriptMode(JavaScriptMode.unrestricted)
       ..addJavaScriptChannel(
         'PrismPopup',
-        onMessageReceived: (m) => _onPopup(tab, m.message),
+        onMessageReceived: (m) => _onMessage(tab, m.message),
       )
       ..setNavigationDelegate(NavigationDelegate(
         onProgress: (p) {
@@ -188,6 +205,7 @@ class _BrowserPageState extends State<BrowserPage> {
         onPageFinished: (u) async {
           tab.url = u;
           tab.loading = 0;
+          tab.trusted = false;
           if (_isCur(tab)) _addr.text = u;
           await _injectGuard(tab);
           try {
@@ -198,6 +216,7 @@ class _BrowserPageState extends State<BrowserPage> {
         onWebResourceError: (err) {
           if (err.isForMainFrame ?? false) {
             tab.loading = 0;
+            tab.trusted = false;
             tab.error = err.description;
             _refresh();
           }
@@ -218,7 +237,13 @@ class _BrowserPageState extends State<BrowserPage> {
             _askDownload(req.url, referer: tab.url, ua: tab.ua);
             return NavigationDecision.prevent;
           }
-          return NavigationDecision.navigate;
+          // Переходы внутри iframe не трогаем: реклама часто живёт там.
+          if (!req.isMainFrame) return NavigationDecision.navigate;
+          if (tab.trusted || _allowedNav(tab, u)) {
+            return NavigationDecision.navigate;
+          }
+          _blockedNav(tab, u);
+          return NavigationDecision.prevent;
         },
       ));
 
@@ -231,6 +256,7 @@ class _BrowserPageState extends State<BrowserPage> {
     );
     if (url != null && url.isNotEmpty) {
       tab.loaded = true;
+      tab.trusted = true;
       try {
         c.loadRequest(Uri.parse(url));
       } catch (e) {
@@ -246,33 +272,64 @@ class _BrowserPageState extends State<BrowserPage> {
     } catch (_) {}
   }
 
-  void _onPopup(BrowserTab opener, String raw) {
+  /// Разрешён ли главный переход без участия пользователя.
+  /// Разрешён переход на тот же сайт и переход по ссылке, на которую нажали.
+  bool _allowedNav(BrowserTab tab, Uri u) {
+    if (u.host.isEmpty) return true;
+    final cur = Uri.tryParse(tab.url);
+    if (cur == null || cur.host.isEmpty) return true;
+    if (_baseHost(u.host) == _baseHost(cur.host)) return true;
+    final t = tab.clickedLinks[u.toString()];
+    return t != null && DateTime.now().millisecondsSinceEpoch - t < 3000;
+  }
+
+  void _onMessage(BrowserTab tab, String raw) {
     final Map<String, dynamic> data;
     try {
       data = jsonDecode(raw) as Map<String, dynamic>;
     } catch (_) {
       return;
     }
-    final target = (data['url'] as String?) ?? '';
-    if (target.isEmpty) return;
+    final type = data['type'];
+    final url = (data['url'] as String?) ?? '';
+    if (url.isEmpty) return;
 
     Uri abs;
     try {
-      abs = Uri.parse(opener.url).resolveUri(Uri.parse(target));
+      abs = Uri.parse(tab.url).resolveUri(Uri.parse(url));
     } catch (_) {
       return;
     }
     if (abs.scheme != 'http' && abs.scheme != 'https') return;
 
-    final byUser = data['user'] == true;
-    if (byUser) {
-      _openTab(abs.toString(), opener: opener, openedBySite: false, focus: true);
-    } else if (_bgPopups) {
-      _openTab(abs.toString(), opener: opener, openedBySite: true, focus: false);
-      _snack('Фоновая вкладка открыта сайтом');
-    } else {
-      _openTab(abs.toString(), opener: opener, openedBySite: true, focus: true);
+    if (type == 'link') {
+      tab.clickedLinks[abs.toString()] = DateTime.now().millisecondsSinceEpoch;
+    } else if (type == 'popup') {
+      _blockedPopup(tab, abs.toString());
     }
+  }
+
+  /// Всплывающее окно заблокировано. Пользователь может открыть его вручную.
+  void _blockedPopup(BrowserTab opener, String url) {
+    _notice(
+      'Заблокировано всплывающее окно',
+      actionLabel: 'Открыть',
+      onAction: () => _openTab(
+        url,
+        opener: opener,
+        openedBySite: true,
+        focus: true,
+      ),
+    );
+  }
+
+  /// Переход на другой сайт без участия пользователя заблокирован.
+  void _blockedNav(BrowserTab tab, Uri u) {
+    _notice(
+      'Переход на ${u.host} заблокирован',
+      actionLabel: 'Открыть',
+      onAction: () => _load(tab, u),
+    );
   }
 
   void _openTab(
@@ -291,6 +348,17 @@ class _BrowserPageState extends State<BrowserPage> {
       if (focus) _active = _tabs.length - 1;
     });
     if (focus) _addr.text = url;
+  }
+
+  /// Загружает адрес по выбору пользователя.
+  void _load(BrowserTab tab, Uri u) {
+    tab.loaded = true;
+    tab.error = null;
+    tab.trusted = true;
+    tab.url = u.toString();
+    if (_isCur(tab)) _addr.text = u.toString();
+    tab.controller.loadRequest(u);
+    _refresh();
   }
 
   void _switchTo(BrowserTab t) {
@@ -328,14 +396,7 @@ class _BrowserPageState extends State<BrowserPage> {
   void _go(String input) {
     final t = input.trim();
     if (t.isEmpty) return;
-    final url = resolveBrowserInput(t);
-    final tab = _cur;
-    tab.loaded = true;
-    tab.error = null;
-    tab.url = url.toString();
-    _addr.text = url.toString();
-    tab.controller.loadRequest(url);
-    _refresh();
+    _load(_cur, resolveBrowserInput(t));
   }
 
   Future<void> _scan() async {
@@ -485,10 +546,24 @@ class _BrowserPageState extends State<BrowserPage> {
     );
   }
 
-  void _snack(String text) {
+  void _notice(
+    String text, {
+    String? actionLabel,
+    VoidCallback? onAction,
+  }) {
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
+    final messenger = ScaffoldMessenger.of(context);
+    messenger.hideCurrentSnackBar();
+    messenger.showSnackBar(SnackBar(
+      content: Text(text),
+      duration: const Duration(seconds: 4),
+      action: actionLabel == null
+          ? null
+          : SnackBarAction(label: actionLabel, onPressed: onAction ?? () {}),
+    ));
   }
+
+  void _snack(String text) => _notice(text);
 
   Widget _siteBanner() {
     return Material(
@@ -576,9 +651,10 @@ class _BrowserPageState extends State<BrowserPage> {
                 onPressed: () {
                   t.error = null;
                   if (t.loaded) {
+                    t.trusted = true;
                     t.controller.reload();
                   } else {
-                    t.controller.loadRequest(Uri.parse(t.url));
+                    _load(t, Uri.parse(t.url));
                   }
                   _refresh();
                 },
@@ -637,7 +713,10 @@ class _BrowserPageState extends State<BrowserPage> {
               tooltip: 'Обновить',
               icon: const Icon(Icons.refresh),
               onPressed: () {
-                if (_cur.loaded) _cur.controller.reload();
+                if (_cur.loaded) {
+                  _cur.trusted = true;
+                  _cur.controller.reload();
+                }
               },
             ),
           ],
