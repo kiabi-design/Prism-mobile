@@ -76,6 +76,7 @@ class Download extends ChangeNotifier {
 
   bool get busy => status == DlStatus.running || status == DlStatus.checking;
   int get blockCount => hashes.length;
+  int get totalBlocks => hashes.length;
 
   int get doneBlocks {
     var n = 0;
@@ -84,6 +85,10 @@ class Download extends ChangeNotifier {
     }
     return n;
   }
+
+  int get remainingBlocks => (totalBlocks - doneBlocks).clamp(0, totalBlocks);
+
+  int get activeBlocks => _inFlight.length;
 
   bool isInFlight(int i) => _inFlight.contains(i);
 
