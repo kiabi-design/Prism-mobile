@@ -610,7 +610,7 @@ class _BrowserPageState extends State<BrowserPage> {
         appBar: AppBar(
           title: TextField(
             controller: _addr,
-            keyboardType: TextInputType.webSearch,
+            keyboardType: TextInputType.text,
             textInputAction: TextInputAction.go,
             decoration: const InputDecoration(
               hintText: 'Поиск или адрес',
