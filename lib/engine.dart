@@ -2,38 +2,28 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
+import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
 
-const int _unknownEnd = 1 << 62;
-const int _minSplit = 512 * 1024;
-const int _minSeg = 1 << 20;
-const int _maxRetries = 6;
+/// Размер блока. Блок скачивается целиком, проверяется и только потом сохраняется.
+const int blockSize = 4 * 1024 * 1024;
+const int _maxBlockRetries = 6;
+const Duration _ioTimeout = Duration(seconds: 30);
 
-enum DlStatus { queued, running, paused, error, merging, done }
-
-/// Сегмент файла: байты [start..end] включительно.
-/// Прогресс хранится в part-файле, его длина = скачанное.
-class Segment {
-  Segment(this.id, this.start, this.end) : pos = start;
-
-  final int id;
-  final int start;
-  int end;
-  int pos;
-  bool active = false;
-  bool failed = false;
-
-  int get remaining => end - pos + 1;
-  bool get complete => pos > end;
-}
+enum DlStatus { queued, running, paused, error, checking, done }
 
 class _Fatal implements Exception {
   _Fatal(this.msg);
   final String msg;
   @override
   String toString() => msg;
+}
+
+class _Cancelled implements Exception {
+  const _Cancelled();
 }
 
 class Download extends ChangeNotifier {
@@ -45,36 +35,74 @@ class Download extends ChangeNotifier {
     required this.work,
     required this.connections,
     this.headers = const <String, String>{},
+    this.expectedSha256,
   }) : created = DateTime.now().millisecondsSinceEpoch;
 
   final String id;
   final String url;
   final Map<String, String> headers;
+  final String? expectedSha256;
   String fileName;
   Directory base; // папка для готового файла
-  final Directory work; // части и состояние (внутри приложения)
+  final Directory work; // блоки и манифест (внутри приложения)
   int connections;
   int created;
+
   int total = -1;
   String? etag;
+  String? lastModified;
   bool ranges = true;
-  List<Segment> segments = [];
+  List<String> hashes = []; // '' = блок не готов
+  String? dataPath; // частичный файл в папке загрузок, потом готовый файл
+  String? savedPath;
   DlStatus status = DlStatus.queued;
   String? error;
-  String? savedPath;
+  String? note;
   double speed = 0;
 
-  int _nextSegId = 0;
-  bool _cancel = false;
   HttpClient? _client;
   Timer? _ticker;
-  int _lastBytes = 0;
+  Timer? _saveTimer;
   Future<void>? _runFuture;
   Future<void> _saveChain = Future.value();
+  final Set<int> _inFlight = {};
+  final Set<int> _givenUp = {};
+  bool _cancel = false;
+  bool _fatal = false;
+  int _received = 0;
+  int _lastReceived = 0;
+  int _plainDone = 0;
+  bool _plainFinished = false;
 
-  bool get busy => status == DlStatus.running || status == DlStatus.merging;
+  bool get busy => status == DlStatus.running || status == DlStatus.checking;
+  int get blockCount => hashes.length;
 
-  int get downloaded => segments.fold(0, (a, s) => a + (s.pos - s.start));
+  int get doneBlocks {
+    var n = 0;
+    for (final h in hashes) {
+      if (h.isNotEmpty) n++;
+    }
+    return n;
+  }
+
+  bool isInFlight(int i) => _inFlight.contains(i);
+
+  int blockLen(int i) => math.min(blockSize, total - i * blockSize);
+  int _offsetOf(int i) => math.min(i * blockSize, total);
+  int _blockCount() => (total + blockSize - 1) ~/ blockSize;
+  String _blkPath(int i) => '${work.path}/$id.$i.blk';
+  String get _mergePath => '${work.path}/$id.merge';
+  String get _jsonPath => '${work.path}/$id.json';
+
+  int get downloaded {
+    if (status == DlStatus.done) return total > 0 ? total : 0;
+    if (!ranges) return _plainDone;
+    var sum = 0;
+    for (var i = 0; i < hashes.length; i++) {
+      if (hashes[i].isNotEmpty) sum += blockLen(i);
+    }
+    return sum;
+  }
 
   double get progress {
     if (status == DlStatus.done) return 1;
@@ -82,7 +110,7 @@ class Download extends ChangeNotifier {
     return (downloaded / total).clamp(0.0, 1.0).toDouble();
   }
 
-  // ---------- состояние на диске ----------
+  // ---------- манифест ----------
 
   Map<String, dynamic> toJson() => {
         'id': id,
@@ -93,40 +121,40 @@ class Download extends ChangeNotifier {
         'created': created,
         'total': total,
         'etag': etag,
+        'lastModified': lastModified,
         'ranges': ranges,
+        'hashes': hashes,
+        'dataPath': dataPath,
+        'savedPath': savedPath,
         'status': status.name,
         'error': error,
-        'savedPath': savedPath,
         'headers': headers,
-        'nextSegId': _nextSegId,
-        'segments': [
-          for (final s in segments) {'id': s.id, 'start': s.start, 'end': s.end}
-        ],
+        'expectedSha256': expectedSha256,
       };
 
   factory Download.fromJson(
       Map<String, dynamic> j, Directory fallbackBase, Directory work) {
     final savedBase = j['base'];
+    final st = DlStatus.values.byName(j['status'] as String);
     final d = Download(
-      id: j['id'],
-      url: j['url'],
-      fileName: j['fileName'],
+      id: j['id'] as String,
+      url: j['url'] as String,
+      fileName: j['fileName'] as String,
       base: savedBase is String ? Directory(savedBase) : fallbackBase,
       work: work,
-      connections: j['connections'],
+      connections: j['connections'] as int,
       headers: Map<String, String>.from((j['headers'] ?? {}) as Map),
+      expectedSha256: j['expectedSha256'] as String?,
     )
-      ..created = j['created']
-      ..total = j['total']
-      ..etag = j['etag']
-      ..ranges = j['ranges']
-      ..error = j['error']
-      ..savedPath = j['savedPath']
-      .._nextSegId = j['nextSegId']
-      ..segments = [
-        for (final s in j['segments']) Segment(s['id'], s['start'], s['end'])
-      ];
-    final st = DlStatus.values.byName(j['status']);
+      ..created = j['created'] as int
+      ..total = j['total'] as int
+      ..etag = j['etag'] as String?
+      ..lastModified = j['lastModified'] as String?
+      ..ranges = j['ranges'] as bool
+      ..hashes = List<String>.from(j['hashes'] as List)
+      ..dataPath = j['dataPath'] as String?
+      ..savedPath = j['savedPath'] as String?
+      ..error = j['error'] as String?;
     d.status = (st == DlStatus.done || st == DlStatus.error)
         ? st
         : DlStatus.paused;
@@ -134,42 +162,41 @@ class Download extends ChangeNotifier {
   }
 
   Future<void> _save() {
+    _saveTimer?.cancel();
+    _saveTimer = null;
     _saveChain = _saveChain.then((_) async {
-      final f = File('${work.path}/$id.json');
+      final f = File(_jsonPath);
       final t = File('${f.path}.tmp');
-      await t.writeAsString(jsonEncode(toJson()));
+      await t.writeAsString(jsonEncode(toJson()), flush: true);
       await t.rename(f.path);
     }).catchError((_) {});
     return _saveChain;
   }
 
-  File _part(Segment s) => File('${work.path}/$id.${s.id}.part');
-
-  Future<void> _syncPos(Segment s) async {
-    final f = _part(s);
-    final len = await f.exists() ? await f.length() : 0;
-    s.pos = math.min(s.start + len, s.end + 1);
-  }
-
-  Future<void> loadProgress() async {
-    if (status == DlStatus.done) return;
-    for (final s in segments) {
-      s.failed = false;
-      s.active = false;
-      if (ranges) {
-        await _syncPos(s);
-      } else {
-        s.pos = s.start;
-      }
-    }
+  /// Сохранение не чаще раза в 2 секунды, чтобы не писать большой манифест на каждый блок.
+  void _scheduleSave() {
+    _saveTimer ??= Timer(const Duration(seconds: 2), () {
+      _saveTimer = null;
+      _save();
+    });
   }
 
   // ---------- управление ----------
 
+  bool _allDone() => ranges
+      ? hashes.isNotEmpty && hashes.every((h) => h.isNotEmpty)
+      : _plainFinished;
+
   void start() {
-    if (busy) return;
+    if (busy || _runFuture != null || status == DlStatus.done) return;
+    // Готовый файл с незавершёнными блоками (после проверки) не докачивается:
+    // его нужно начать заново.
+    if (savedPath != null && !_allDone()) return;
     _cancel = false;
+    _fatal = false;
     error = null;
+    note = null;
+    _received = 0;
     status = DlStatus.running;
     speed = 0;
     notifyListeners();
@@ -177,25 +204,118 @@ class Download extends ChangeNotifier {
   }
 
   Future<void> pause() async {
-    if (_runFuture == null) return;
+    final f = _runFuture;
+    if (f == null) return;
     _cancel = true;
     _client?.close(force: true);
-    await _runFuture;
+    await f;
   }
 
+  /// Удаляет блоки и частичный файл, начинает загрузку с нуля.
+  Future<void> restart() async {
+    await pause();
+    await _cleanBlocks();
+    final p = dataPath;
+    if (p != null) {
+      final f = File(p);
+      if (await f.exists()) await f.delete();
+    }
+    dataPath = null;
+    savedPath = null;
+    hashes = [];
+    total = -1;
+    etag = null;
+    lastModified = null;
+    ranges = true;
+    _plainDone = 0;
+    _plainFinished = false;
+    error = null;
+    note = null;
+    status = DlStatus.paused;
+    await _save();
+    start();
+  }
+
+  /// Удаляет служебные файлы. Готовый файл удаляется только при deleteFile.
   Future<void> wipe({required bool deleteFile}) async {
-    for (final s in segments) {
-      final f = _part(s);
+    await pause();
+    await _cleanBlocks();
+    final p = dataPath;
+    if (p != null && (savedPath == null || deleteFile)) {
+      final f = File(p);
       if (await f.exists()) await f.delete();
     }
-    final tmp = File('${work.path}/$id.tmp');
-    if (await tmp.exists()) await tmp.delete();
-    final j = File('${work.path}/$id.json');
+    final j = File(_jsonPath);
     if (await j.exists()) await j.delete();
-    if (deleteFile && savedPath != null) {
-      final f = File(savedPath!);
-      if (await f.exists()) await f.delete();
+  }
+
+  /// Проверка блоков с диска. Испорченные блоки помечаются, и ▶ докачает только их.
+  Future<void> verify() async {
+    if (busy || _runFuture != null || !ranges || hashes.isEmpty) return;
+    if (dataPath == null) return;
+    _cancel = false;
+    error = null;
+    note = null;
+    status = DlStatus.checking;
+    notifyListeners();
+    final f = _runVerify();
+    _runFuture = f;
+    await f;
+  }
+
+  Future<void> _runVerify() async {
+    final merged = savedPath != null;
+    var bad = 0;
+    var failed = false;
+    RandomAccessFile? raf;
+    try {
+      if (merged) raf = await File(dataPath!).open(mode: FileMode.read);
+      for (var i = 0; i < hashes.length && !_cancel; i++) {
+        if (hashes[i].isEmpty) continue;
+        final len = blockLen(i);
+        Uint8List? bytes;
+        if (merged) {
+          await raf!.setPosition(i * blockSize);
+          bytes = await raf.read(len);
+        } else {
+          final f = File(_blkPath(i));
+          if (await f.exists()) bytes = await f.readAsBytes();
+        }
+        if (bytes == null ||
+            bytes.length != len ||
+            sha256.convert(bytes).toString() != hashes[i]) {
+          hashes[i] = '';
+          bad++;
+          if (!merged) {
+            final f = File(_blkPath(i));
+            if (await f.exists()) await f.delete();
+          }
+        }
+        if (i % 16 == 0) notifyListeners();
+      }
+    } catch (e) {
+      failed = true;
+      error = 'Проверка не удалась: $e';
+    } finally {
+      await raf?.close();
     }
+
+    if (failed) {
+      status = DlStatus.error;
+    } else if (bad > 0) {
+      status = DlStatus.error;
+      error = merged
+          ? 'Повреждено блоков: $bad. Готовый файл не ремонтируется: нажмите «Заново».'
+          : 'Повреждено блоков: $bad. Нажмите ▶ — докачаются только они.';
+    } else if (_cancel) {
+      status = merged ? DlStatus.done : DlStatus.paused;
+    } else {
+      status = merged ? DlStatus.done : DlStatus.paused;
+      note = 'Проверка пройдена: повреждённых блоков нет.';
+    }
+    await _save();
+    _runFuture = null;
+    notifyListeners();
   }
 
   // ---------- основной цикл ----------
@@ -204,40 +324,46 @@ class Download extends ChangeNotifier {
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 20)
       ..autoUncompress = false
-      ..userAgent = 'Mozilla/5.0 (compatible; PrismMobile/0.4)';
+      ..userAgent = 'Mozilla/5.0 (compatible; PrismMobile/0.5)';
     _client = client;
+    _givenUp.clear();
+    _lastReceived = _received;
+    _ticker = Timer.periodic(const Duration(milliseconds: 500), _tick);
     try {
       await work.create(recursive: true);
-      if (segments.isEmpty) {
+      if (dataPath == null) {
         await _probe();
-        _plan();
+        dataPath = '${base.path}/.$id.prism-part';
+        hashes = ranges ? List<String>.filled(_blockCount(), '') : <String>[];
         await _save();
-      } else {
-        await loadProgress();
       }
-      notifyListeners();
-      _lastBytes = downloaded;
-      _ticker = Timer.periodic(const Duration(milliseconds: 500), _tick);
+      if (ranges) {
+        await _workers();
+      } else {
+        await _plainStream();
+      }
 
-      final n = ranges ? connections : 1;
-      await Future.wait(List.generate(n, (_) => _worker()));
-      _ticker?.cancel();
-
-      if (_cancel) {
+      if (_fatal) {
+        status = DlStatus.error;
+      } else if (_cancel) {
         status = DlStatus.paused;
-      } else if (segments.every((s) => s.complete)) {
-        await _merge();
-        status = DlStatus.done;
+      } else if (_allDone()) {
+        await _finish();
       } else {
         status = DlStatus.error;
         error ??=
-            'Часть сегментов не скачалась. Нажмите ▶: докачаются только они.';
+            'Не скачалось блоков: ${hashes.where((h) => h.isEmpty).length}. Нажмите ▶ — докачаются только они.';
       }
     } catch (e) {
-      status = _cancel ? DlStatus.paused : DlStatus.error;
-      if (!_cancel) error = e is _Fatal ? e.msg : '$e';
+      if (_cancel && !_fatal) {
+        status = DlStatus.paused;
+      } else {
+        status = DlStatus.error;
+        error = e is _Fatal ? e.msg : '$e';
+      }
     } finally {
       _ticker?.cancel();
+      _ticker = null;
       client.close(force: true);
       _client = null;
       speed = 0;
@@ -248,10 +374,9 @@ class Download extends ChangeNotifier {
   }
 
   void _tick(Timer _) {
-    final now = downloaded;
-    final instant = (now - _lastBytes) / 0.5;
-    speed = speed == 0 ? instant : speed * 0.6 + instant * 0.4;
-    _lastBytes = now;
+    final delta = _received - _lastReceived;
+    _lastReceived = _received;
+    speed = speed * 0.5 + (delta / 0.5) * 0.5;
     notifyListeners();
   }
 
@@ -271,13 +396,13 @@ class Download extends ChangeNotifier {
     _applyHeaders(req);
     req.headers.set(HttpHeaders.rangeHeader, 'bytes=0-0');
     req.headers.set(HttpHeaders.acceptEncodingHeader, 'identity');
-    final res = await req.close().timeout(const Duration(seconds: 30));
+    final res = await req.close().timeout(_ioTimeout);
 
     if (res.statusCode == 206) {
       final cr = res.headers.value(HttpHeaders.contentRangeHeader) ?? '';
       final m = RegExp(r'/(\d+)$').firstMatch(cr);
-      ranges = m != null;
       total = m != null ? int.parse(m.group(1)!) : -1;
+      ranges = m != null && total > 0;
     } else if (res.statusCode == 200) {
       ranges = false;
       total = res.contentLength;
@@ -287,6 +412,7 @@ class Download extends ChangeNotifier {
       throw _Fatal('Сервер ответил HTTP $code');
     }
     etag = res.headers.value(HttpHeaders.etagHeader);
+    lastModified = res.headers.value(HttpHeaders.lastModifiedHeader);
 
     final cd = res.headers.value('content-disposition');
     if (cd != null) {
@@ -320,215 +446,253 @@ class Download extends ChangeNotifier {
     }
   }
 
-  void _plan() {
-    segments = [];
-    if (!ranges || total <= 0) {
-      segments.add(
-          Segment(_nextSegId++, 0, total > 0 ? total - 1 : _unknownEnd));
-      return;
-    }
-    final n = math.max(1, math.min(connections, total ~/ _minSeg));
-    final size = (total / n).ceil();
-    for (var i = 0; i < n; i++) {
-      final s = i * size;
-      final e = math.min(total - 1, s + size - 1);
-      if (s > e) break;
-      segments.add(Segment(_nextSegId++, s, e));
-    }
+  // ---------- загрузка блоков ----------
+
+  Future<void> _workers() async {
+    final n = math.max(1, math.min(connections, hashes.length));
+    await Future.wait(List.generate(n, (_) => _worker()));
   }
 
-  // ---------- воркеры ----------
+  int? _nextBlock() {
+    for (var i = 0; i < hashes.length; i++) {
+      if (hashes[i].isEmpty &&
+          !_inFlight.contains(i) &&
+          !_givenUp.contains(i)) {
+        return i;
+      }
+    }
+    return null;
+  }
 
   Future<void> _worker() async {
     while (!_cancel) {
-      final s = _claim();
-      if (s == null) return;
+      final i = _nextBlock();
+      if (i == null) return;
+      _inFlight.add(i);
       try {
-        await _runSegment(s);
+        await _downloadWithRetry(i);
       } finally {
-        s.active = false;
+        _inFlight.remove(i);
+        notifyListeners();
       }
     }
   }
 
-  Segment? _claim() {
-    for (final s in segments) {
-      if (!s.active && !s.complete && !s.failed) {
-        s.active = true;
-        return s;
-      }
-    }
-    if (!ranges) return null;
-    Segment? victim;
-    for (final s in segments) {
-      if (s.active &&
-          s.remaining >= 2 * _minSplit &&
-          (victim == null || s.remaining > victim.remaining)) {
-        victim = s;
-      }
-    }
-    if (victim == null) return null;
-    final mid = victim.pos + victim.remaining ~/ 2;
-    final ns = Segment(_nextSegId++, mid, victim.end)..active = true;
-    victim.end = mid - 1;
-    segments.add(ns);
-    unawaited(_save());
-    return ns;
-  }
-
-  Future<void> _runSegment(Segment s) async {
+  Future<void> _downloadWithRetry(int i) async {
     var fails = 0;
-    while (!_cancel && !s.complete) {
-      final before = s.pos;
+    while (!_cancel) {
       try {
-        await _fetch(s);
+        await _fetchBlock(i);
+        return;
+      } on _Cancelled {
+        return;
       } on _Fatal catch (e) {
-        error = e.msg;
-        s.failed = true;
+        if (!_cancel) {
+          _fatal = true;
+          error = e.msg;
+          _cancel = true;
+          _client?.close(force: true);
+        }
         return;
       } catch (e) {
         if (_cancel) return;
-        if (ranges) await _syncPos(s);
-        if (s.pos > before) fails = 0;
         fails++;
-        if (fails > _maxRetries) {
-          s.failed = true;
-          error = 'Сегмент ${s.id}: $e';
+        if (fails > _maxBlockRetries) {
+          _givenUp.add(i);
+          error = 'Блок ${i + 1}: $e';
           return;
         }
-        final delay = math.min(15000, 500 * (1 << fails));
-        await Future.delayed(Duration(milliseconds: delay));
+        await Future.delayed(
+            Duration(milliseconds: math.min(15000, 500 * (1 << fails))));
       }
     }
   }
 
-  Future<void> _fetch(Segment s) async {
-    final part = _part(s);
-    if (ranges) {
-      await _syncPos(s);
-      if (s.complete) return;
-    } else {
-      if (await part.exists()) await part.delete();
-      s.pos = s.start;
-    }
+  Future<void> _fetchBlock(int i) async {
+    final start = i * blockSize;
+    final len = blockLen(i);
+    final end = start + len - 1;
 
     final req = await _client!.getUrl(Uri.parse(url));
     _applyHeaders(req);
     req.headers.set(HttpHeaders.acceptEncodingHeader, 'identity');
-    if (ranges) {
-      req.headers.set(HttpHeaders.rangeHeader, 'bytes=${s.pos}-${s.end}');
-      final tag = etag;
-      if (tag != null && !tag.startsWith('W/')) {
-        req.headers.set(HttpHeaders.ifRangeHeader, tag);
-      }
+    req.headers.set(HttpHeaders.rangeHeader, 'bytes=$start-$end');
+    final tag = etag;
+    final validator = (tag != null && !tag.startsWith('W/')) ? tag : lastModified;
+    if (validator != null) {
+      req.headers.set(HttpHeaders.ifRangeHeader, validator);
     }
-    final res = await req.close().timeout(const Duration(seconds: 30));
+    final res = await req.close().timeout(_ioTimeout);
 
-    final code = res.statusCode;
-    if (ranges ? code != 206 : code != 200) {
+    if (_cancel) {
       await _discard(res);
-      if (ranges && code == 200) {
-        throw _Fatal(
-            'Файл на сервере изменился или сервер игнорирует Range. Удалите загрузку и начните заново.');
+      throw const _Cancelled();
+    }
+    if (res.statusCode != 206) {
+      final code = res.statusCode;
+      await _discard(res);
+      if (code == 200) {
+        throw _Fatal('Файл на сервере изменился. Нажмите «Заново».');
       }
       if (code >= 400 && code < 500 && code != 408 && code != 429) {
         throw _Fatal('HTTP $code');
       }
       throw HttpException('HTTP $code');
     }
-    if (ranges) {
-      final cr = res.headers.value(HttpHeaders.contentRangeHeader) ?? '';
-      final m = RegExp(r'bytes (\d+)-').firstMatch(cr);
-      if (m == null || int.parse(m.group(1)!) != s.pos) {
-        await _discard(res);
-        throw const HttpException('Сервер вернул не тот диапазон');
-      }
+
+    final cr = res.headers.value(HttpHeaders.contentRangeHeader) ?? '';
+    final m = RegExp(r'bytes (\d+)-(\d+)/(\d+)').firstMatch(cr);
+    if (m == null || int.parse(m.group(3)!) != total) {
+      await _discard(res);
+      throw _Fatal('Размер файла на сервере изменился. Нажмите «Заново».');
+    }
+    if (int.parse(m.group(1)!) != start || int.parse(m.group(2)!) != end) {
+      await _discard(res);
+      throw HttpException('Сервер вернул другой диапазон');
     }
 
-    final raf = await part.open(mode: FileMode.append);
+    final builder = BytesBuilder(copy: false);
+    await for (final chunk in res.timeout(_ioTimeout)) {
+      if (_cancel) throw const _Cancelled();
+      builder.add(chunk);
+      _received += chunk.length;
+    }
+    final bytes = builder.takeBytes();
+    if (bytes.length != len) {
+      throw HttpException('Блок пришёл не полностью');
+    }
+
+    final hash = sha256.convert(bytes).toString();
+    final tmp = File('${_blkPath(i)}.tmp');
+    await tmp.writeAsBytes(bytes, flush: true);
+    await tmp.rename(_blkPath(i));
+    hashes[i] = hash;
+    _scheduleSave();
+  }
+
+  /// Сервер без Range: качаем одним потоком с нуля, докачки нет.
+  Future<void> _plainStream() async {
+    final p = File(dataPath!);
+    if (await p.exists()) await p.delete();
+    _plainDone = 0;
+
+    final req = await _client!.getUrl(Uri.parse(url));
+    _applyHeaders(req);
+    req.headers.set(HttpHeaders.acceptEncodingHeader, 'identity');
+    final res = await req.close().timeout(_ioTimeout);
+    if (res.statusCode != 200) {
+      final code = res.statusCode;
+      await _discard(res);
+      throw _Fatal('HTTP $code');
+    }
+
+    final sink = p.openWrite();
     try {
-      await for (final chunk in res.timeout(const Duration(seconds: 30))) {
+      await for (final chunk in res.timeout(_ioTimeout)) {
         if (_cancel) break;
-        final allowed = s.end - s.pos + 1;
-        if (allowed <= 0) break;
-        final n = math.min(chunk.length, allowed);
-        s.pos += n;
-        await raf.writeFrom(chunk, 0, n);
-        if (s.pos > s.end) break;
+        sink.add(chunk);
+        _plainDone += chunk.length;
+        _received += chunk.length;
       }
     } finally {
-      await raf.close();
+      await sink.close();
     }
     if (_cancel) return;
-
-    if (!ranges) {
-      if (total > 0 && s.pos != total) {
-        throw const HttpException('Файл скачан не полностью');
-      }
-      s.end = s.pos - 1;
-      total = s.pos;
-      return;
+    if (total > 0 && _plainDone != total) {
+      throw HttpException('Файл скачан не полностью');
     }
-    if (!s.complete) throw const HttpException('Соединение оборвалось');
+    total = _plainDone;
+    _plainFinished = true;
   }
 
   // ---------- сборка ----------
 
+  Future<String> _readOrEmpty(String path) async {
+    final f = File(path);
+    if (!await f.exists()) return '';
+    return f.readAsString();
+  }
+
+  Future<int> _readMergeMark() async {
+    return int.tryParse((await _readOrEmpty(_mergePath)).trim()) ?? 0;
+  }
+
+  Future<void> _writeMergeMark(int n) async {
+    await File(_mergePath).writeAsString('$n', flush: true);
+  }
+
+  /// Склеивает блоки в частичный файл. Прогресс склейки сохраняется,
+  /// поэтому после сбоя она продолжается с места остановки.
   Future<void> _merge() async {
-    status = DlStatus.merging;
-    notifyListeners();
-    final sorted = [...segments]..sort((a, b) => a.start.compareTo(b.start));
-    final tmp = File('${work.path}/$id.tmp');
-
-    // 1. Склеиваем части во временный файл внутри приложения.
+    final p = File(dataPath!);
+    var from = await _readMergeMark();
+    if (from > hashes.length) from = 0;
+    final raf = await p.open(mode: FileMode.append);
     try {
-      final out = tmp.openWrite();
-      try {
-        for (final s in sorted) {
-          final need = s.end - s.start + 1;
-          final f = _part(s);
-          if (!await f.exists() || await f.length() < need) {
-            throw _Fatal('Часть ${s.id} повреждена. Нажмите ▶ для докачки.');
-          }
-          await out.addStream(f.openRead(0, need));
-        }
-      } finally {
-        await out.close();
+      final len = await raf.length();
+      if (len < _offsetOf(from)) {
+        throw _Fatal('Часть файла потеряна. Нажмите «Заново».');
       }
-    } catch (_) {
-      await loadProgress();
-      rethrow;
-    }
-
-    // 2. Копируем в выбранную папку. Части удаляем только после успеха,
-    //    поэтому при ошибке записи докачка не начинается с нуля.
-    File? target;
-    try {
-      target = await _freeTarget();
-      await tmp.copy(target.path);
-    } catch (_) {
-      if (target != null && await target.exists()) {
-        await target.delete();
+      // Убираем всё, что могло записаться после последней отметки.
+      await raf.truncate(_offsetOf(from));
+      for (var i = from; i < hashes.length; i++) {
+        if (_cancel) throw const _Cancelled();
+        final bytes = await File(_blkPath(i)).readAsBytes();
+        await raf.writeFrom(bytes);
+        await raf.flush();
+        await _writeMergeMark(i + 1);
+        await File(_blkPath(i)).delete();
       }
-      throw _Fatal(
-          'Нет доступа к папке «${base.path}». Скачанное сохранено: выберите другую папку в настройках и нажмите ▶.');
-    }
-
-    savedPath = target.path;
-    await tmp.delete();
-    for (final s in segments) {
-      final f = _part(s);
-      if (await f.exists()) await f.delete();
+    } finally {
+      await raf.close();
     }
   }
 
+  Future<void> _finish() async {
+    status = DlStatus.checking;
+    notifyListeners();
+
+    if (savedPath == null) {
+      if (ranges) await _merge();
+      if (!ranges) _plainFinished = true;
+      final target = await _freeTarget();
+      await File(dataPath!).rename(target.path);
+      savedPath = target.path;
+      dataPath = savedPath;
+      await _cleanBlocks();
+    }
+
+    final want = expectedSha256;
+    if (want != null && want.isNotEmpty) {
+      final digest = await sha256.bind(File(savedPath!).openRead()).first;
+      if (digest.toString() != want) {
+        status = DlStatus.error;
+        error =
+            'SHA-256 не совпал с указанным. Данные, полученные по сети, неверны. Нажмите «Заново».';
+        return;
+      }
+    }
+    status = DlStatus.done;
+    note = null;
+  }
+
   Future<File> _freeTarget() async {
-    var target = File('${base.path}/$fileName');
+    final dir = File(dataPath!).parent;
+    var target = File('${dir.path}/$fileName');
     var i = 1;
     while (await target.exists()) {
-      target = File('${base.path}/${_suffixed(fileName, i++)}');
+      target = File('${dir.path}/${_suffixed(fileName, i++)}');
     }
     return target;
+  }
+
+  Future<void> _cleanBlocks() async {
+    for (var i = 0; i < hashes.length; i++) {
+      final f = File(_blkPath(i));
+      if (await f.exists()) await f.delete();
+    }
+    final m = File(_mergePath);
+    if (await m.exists()) await m.delete();
   }
 
   static String _suffixed(String name, int n) {
@@ -575,8 +739,9 @@ class DownloadManager extends ChangeNotifier {
       if (e is File && e.path.endsWith('.json')) {
         try {
           final d = Download.fromJson(
-              jsonDecode(await e.readAsString()), base, work);
-          await d.loadProgress();
+              jsonDecode(await e.readAsString()) as Map<String, dynamic>,
+              base,
+              work);
           d.addListener(notifyListeners);
           items.add(d);
         } catch (_) {}
@@ -595,8 +760,12 @@ class DownloadManager extends ChangeNotifier {
     return true;
   }
 
-  Download add(String url, int connections,
-      {Map<String, String> headers = const <String, String>{}}) {
+  Download add(
+    String url,
+    int connections, {
+    Map<String, String> headers = const <String, String>{},
+    String? expectedSha256,
+  }) {
     final d = Download(
       id: DateTime.now().microsecondsSinceEpoch.toString(),
       url: url,
@@ -605,6 +774,7 @@ class DownloadManager extends ChangeNotifier {
       work: work,
       connections: connections,
       headers: headers,
+      expectedSha256: expectedSha256,
     );
     d.addListener(notifyListeners);
     items.insert(0, d);
@@ -613,10 +783,9 @@ class DownloadManager extends ChangeNotifier {
     return d;
   }
 
-  /// Останавливает загрузку и удаляет её части.
-  /// deleteFile: true также удаляет уже готовый файл.
+  /// Останавливает загрузку и удаляет служебные файлы.
+  /// deleteFile: true также удаляет готовый файл.
   Future<void> remove(Download d, {required bool deleteFile}) async {
-    await d.pause();
     await d.wipe(deleteFile: deleteFile);
     items.remove(d);
     notifyListeners();
