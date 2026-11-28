@@ -1,27 +1,62 @@
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:share_plus/share_plus.dart';
 
 import 'browser.dart';
 import 'engine.dart';
+import 'settings.dart';
+import 'theme.dart';
+
+const String appVersion = '0.4.0';
 
 void main() => runApp(const PrismApp());
 
-class PrismApp extends StatelessWidget {
+class PrismApp extends StatefulWidget {
   const PrismApp({super.key});
 
   @override
-  Widget build(BuildContext context) => MaterialApp(
-        title: 'Prism Mobile',
-        debugShowCheckedModeBanner: false,
-        theme: ThemeData(colorSchemeSeed: Colors.indigo, useMaterial3: true),
-        darkTheme: ThemeData(
-          colorSchemeSeed: Colors.indigo,
-          useMaterial3: true,
-          brightness: Brightness.dark,
-        ),
-        home: const HomePage(),
-      );
+  State<PrismApp> createState() => _PrismAppState();
+}
+
+class _PrismAppState extends State<PrismApp> {
+  final settings = AppSettings();
+  final manager = DownloadManager();
+  bool ready = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _boot();
+  }
+
+  Future<void> _boot() async {
+    await settings.load();
+    await manager.init(settings.downloadDir);
+    if (mounted) setState(() => ready = true);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: settings,
+      builder: (context, _) {
+        final accent = accentColors[settings.accent];
+        return MaterialApp(
+          title: 'Prism',
+          debugShowCheckedModeBanner: false,
+          themeMode: settings.themeMode,
+          theme: buildTheme(Brightness.light, accent),
+          darkTheme: buildTheme(Brightness.dark, accent),
+          home: ready
+              ? HomePage(settings: settings, manager: manager)
+              : const Scaffold(
+                  body: Center(child: CircularProgressIndicator()),
+                ),
+        );
+      },
+    );
+  }
 }
 
 String fmtBytes(num b) {
@@ -36,26 +71,23 @@ String fmtBytes(num b) {
   return '${v.toStringAsFixed(i == 0 ? 0 : 1)} ${u[i]}';
 }
 
+// ---------- главный экран ----------
+
 class HomePage extends StatefulWidget {
-  const HomePage({super.key});
+  const HomePage({super.key, required this.settings, required this.manager});
+
+  final AppSettings settings;
+  final DownloadManager manager;
 
   @override
   State<HomePage> createState() => _HomePageState();
 }
 
 class _HomePageState extends State<HomePage> {
-  final manager = DownloadManager();
   final urlCtrl = TextEditingController();
-  int connections = 8;
-  bool ready = false;
 
-  @override
-  void initState() {
-    super.initState();
-    manager.init().then((_) {
-      if (mounted) setState(() => ready = true);
-    });
-  }
+  AppSettings get s => widget.settings;
+  DownloadManager get m => widget.manager;
 
   @override
   void dispose() {
@@ -69,17 +101,19 @@ class _HomePageState extends State<HomePage> {
     if (t != null) urlCtrl.text = t.trim();
   }
 
+  void _snack(String text) {
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
+  }
+
   void _add() {
     final u = Uri.tryParse(urlCtrl.text.trim());
     if (u == null ||
         !(u.scheme == 'http' || u.scheme == 'https') ||
         u.host.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Нужна ссылка вида https://…')),
-      );
+      _snack('Нужна ссылка вида https://…');
       return;
     }
-    manager.add(u.toString(), connections);
+    m.add(u.toString(), s.connections);
     urlCtrl.clear();
     FocusScope.of(context).unfocus();
   }
@@ -93,7 +127,7 @@ class _HomePageState extends State<HomePage> {
         builder: (_) => BrowserPage(
           startUrl: start,
           onDownload: (url, headers) =>
-              manager.add(url, connections, headers: headers),
+              m.add(url, s.connections, headers: headers),
         ),
       ),
     );
@@ -102,91 +136,168 @@ class _HomePageState extends State<HomePage> {
   void _openSettings() {
     Navigator.push(
       context,
-      MaterialPageRoute(builder: (_) => const BrowserSettingsPage()),
+      MaterialPageRoute(
+        builder: (_) => SettingsPage(settings: s, manager: m),
+      ),
     );
   }
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(
-        title: const Text('Prism Mobile'),
-        actions: [
+      body: AppBackground(
+        child: SafeArea(
+          child: ListenableBuilder(
+            listenable: Listenable.merge([s, m]),
+            builder: (context, _) => Column(
+              children: [
+                _header(context),
+                _inputCard(context),
+                Expanded(child: _list(context)),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _header(BuildContext context) {
+    final tt = Theme.of(context).textTheme;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 12, 8, 4),
+      child: Row(
+        children: [
+          ClipRRect(
+            borderRadius: BorderRadius.circular(10),
+            child: Image.asset(
+              'assets/icon.png',
+              width: 36,
+              height: 36,
+              fit: BoxFit.cover,
+              errorBuilder: (c, e, st) => const Icon(Icons.blur_on, size: 36),
+            ),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              'Prism',
+              style: tt.headlineSmall?.copyWith(fontWeight: FontWeight.w700),
+            ),
+          ),
           IconButton(
             tooltip: 'Браузер',
             icon: const Icon(Icons.public),
             onPressed: _openBrowser,
           ),
           IconButton(
-            tooltip: 'Настройки браузера',
-            icon: const Icon(Icons.settings),
+            tooltip: 'Настройки',
+            icon: const Icon(Icons.tune),
             onPressed: _openSettings,
           ),
         ],
       ),
-      body: !ready
-          ? const Center(child: CircularProgressIndicator())
-          : Column(
+    );
+  }
+
+  Widget _inputCard(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final tt = Theme.of(context).textTheme;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+      child: Glass(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            TextField(
+              controller: urlCtrl,
+              keyboardType: TextInputType.url,
+              textInputAction: TextInputAction.done,
+              decoration: InputDecoration(
+                hintText: 'Вставьте ссылку на файл',
+                isDense: true,
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(14),
+                ),
+                suffixIcon: IconButton(
+                  tooltip: 'Вставить',
+                  icon: const Icon(Icons.content_paste),
+                  onPressed: _paste,
+                ),
+              ),
+              onSubmitted: (_) => _add(),
+            ),
+            const SizedBox(height: 10),
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              crossAxisAlignment: WrapCrossAlignment.center,
               children: [
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(12, 12, 12, 4),
-                  child: TextField(
-                    controller: urlCtrl,
-                    keyboardType: TextInputType.url,
-                    decoration: InputDecoration(
-                      border: const OutlineInputBorder(),
-                      hintText: 'Ссылка на файл',
-                      suffixIcon: IconButton(
-                        icon: const Icon(Icons.content_paste),
-                        onPressed: _paste,
-                      ),
-                    ),
-                    onSubmitted: (_) => _add(),
+                Text('Потоков:', style: tt.bodyMedium),
+                for (final n in const [1, 2, 4, 8, 16])
+                  ChoiceChip(
+                    label: Text('$n'),
+                    selected: s.connections == n,
+                    onSelected: (_) => s.setConnections(n),
                   ),
-                ),
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 12),
-                  child: Row(
-                    children: [
-                      const Text('Потоков: '),
-                      DropdownButton<int>(
-                        value: connections,
-                        items: [
-                          for (final n in [1, 2, 4, 8, 16])
-                            DropdownMenuItem(value: n, child: Text('$n')),
-                        ],
-                        onChanged: (v) => setState(() => connections = v ?? 8),
-                      ),
-                      const Spacer(),
-                      FilledButton.icon(
-                        onPressed: _add,
-                        icon: const Icon(Icons.download),
-                        label: const Text('Скачать'),
-                      ),
-                    ],
-                  ),
-                ),
-                const Divider(),
+              ],
+            ),
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                Icon(Icons.folder_outlined, size: 18, color: cs.onSurfaceVariant),
+                const SizedBox(width: 6),
                 Expanded(
-                  child: ListenableBuilder(
-                    listenable: manager,
-                    builder: (context, _) {
-                      if (manager.items.isEmpty) {
-                        return const Center(child: Text('Пока пусто'));
-                      }
-                      return ListView.builder(
-                        itemCount: manager.items.length,
-                        itemBuilder: (context, i) =>
-                            _Tile(d: manager.items[i], manager: manager),
-                      );
-                    },
+                  child: Text(
+                    m.base.path,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: tt.bodySmall,
                   ),
+                ),
+                const SizedBox(width: 8),
+                FilledButton.icon(
+                  onPressed: _add,
+                  icon: const Icon(Icons.download),
+                  label: const Text('Скачать'),
                 ),
               ],
             ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _list(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final tt = Theme.of(context).textTheme;
+    if (m.items.isEmpty) {
+      return Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.blur_on, size: 64, color: cs.primary.withOpacity(0.7)),
+            const SizedBox(height: 12),
+            Text('Загрузок пока нет', style: tt.titleMedium),
+            const SizedBox(height: 4),
+            Text(
+              'Вставьте ссылку выше или откройте браузер',
+              style: tt.bodySmall,
+            ),
+          ],
+        ),
+      );
+    }
+    return ListView.builder(
+      padding: const EdgeInsets.fromLTRB(12, 6, 12, 24),
+      itemCount: m.items.length,
+      itemBuilder: (c, i) => _Tile(d: m.items[i], manager: m),
     );
   }
 }
+
+// ---------- карточка загрузки ----------
 
 class _Tile extends StatelessWidget {
   const _Tile({required this.d, required this.manager});
@@ -207,7 +318,7 @@ class _Tile extends StatelessWidget {
             : fmtBytes(d.downloaded);
         return '$pct · $size · ${fmtBytes(d.speed.round())}/с · потоков: $act';
       case DlStatus.paused:
-        return 'Пауза · $pct · сегментов осталось: $left из ${d.segments.length}';
+        return 'Пауза · $pct · осталось сегментов: $left из ${d.segments.length}';
       case DlStatus.error:
         return 'Ошибка: ${d.error ?? ''}\nОсталось сегментов: $left из ${d.segments.length}';
       case DlStatus.merging:
@@ -217,11 +328,32 @@ class _Tile extends StatelessWidget {
     }
   }
 
-  Future<void> _confirmDelete(BuildContext context) async {
+  Future<void> _cancel(BuildContext context) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: const Text('Отменить загрузку?'),
+        content: const Text('Скачанные части будут удалены. Файл не сохранится.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(c, false),
+            child: const Text('Нет'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(c, true),
+            child: const Text('Да, отменить'),
+          ),
+        ],
+      ),
+    );
+    if (ok == true) await manager.remove(d, deleteFile: false);
+  }
+
+  Future<void> _delete(BuildContext context) async {
     final choice = await showDialog<int>(
       context: context,
       builder: (c) => SimpleDialog(
-        title: const Text('Удалить загрузку'),
+        title: const Text('Удалить из списка'),
         children: [
           SimpleDialogOption(
             onPressed: () => Navigator.pop(c, 1),
@@ -243,31 +375,39 @@ class _Tile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    return Card(
-      margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-      child: Padding(
-        padding: const EdgeInsets.all(12),
+    final tt = Theme.of(context).textTheme;
+    final canCancel = d.status != DlStatus.merging && d.status != DlStatus.done;
+
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: Glass(
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text(d.fileName,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: Theme.of(context).textTheme.titleMedium),
-            const SizedBox(height: 8),
+            Text(
+              d.fileName,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: tt.titleMedium?.copyWith(fontWeight: FontWeight.w600),
+            ),
+            const SizedBox(height: 10),
             if (d.status != DlStatus.done && d.total > 0)
               ClipRRect(
-                borderRadius: BorderRadius.circular(3),
+                borderRadius: BorderRadius.circular(4),
                 child: CustomPaint(
-                  size: const Size(double.infinity, 12),
+                  size: const Size(double.infinity, 10),
                   painter: _SegmentMap(
-                      d, cs.surfaceContainerHighest, cs.primary, cs.error),
+                    d,
+                    cs.surfaceContainerHighest,
+                    cs.primary,
+                    cs.error,
+                  ),
                 ),
               )
             else if (d.status == DlStatus.running)
               const LinearProgressIndicator(),
-            const SizedBox(height: 6),
-            Text(_status(), style: Theme.of(context).textTheme.bodySmall),
+            const SizedBox(height: 8),
+            Text(_status(), style: tt.bodySmall),
             Row(
               mainAxisAlignment: MainAxisAlignment.end,
               children: [
@@ -277,7 +417,9 @@ class _Tile extends StatelessWidget {
                     icon: const Icon(Icons.pause),
                     onPressed: d.pause,
                   ),
-                if (d.status == DlStatus.paused || d.status == DlStatus.error)
+                if (d.status == DlStatus.paused ||
+                    d.status == DlStatus.error ||
+                    d.status == DlStatus.queued)
                   IconButton(
                     tooltip: 'Продолжить',
                     icon: const Icon(Icons.play_arrow),
@@ -289,13 +431,20 @@ class _Tile extends StatelessWidget {
                     icon: const Icon(Icons.ios_share),
                     onPressed: () => Share.shareXFiles([XFile(d.savedPath!)]),
                   ),
-                IconButton(
-                  tooltip: 'Удалить',
-                  icon: const Icon(Icons.delete_outline),
-                  onPressed: d.status == DlStatus.merging
-                      ? null
-                      : () => _confirmDelete(context),
-                ),
+                if (canCancel)
+                  IconButton(
+                    tooltip: 'Отмена',
+                    icon: const Icon(Icons.close),
+                    onPressed: () => _cancel(context),
+                  ),
+                if (d.status == DlStatus.done || d.status == DlStatus.merging)
+                  IconButton(
+                    tooltip: 'Удалить',
+                    icon: const Icon(Icons.delete_outline),
+                    onPressed: d.status == DlStatus.merging
+                        ? null
+                        : () => _delete(context),
+                  ),
               ],
             ),
           ],
@@ -305,7 +454,7 @@ class _Tile extends StatelessWidget {
   }
 }
 
-/// Полоса всего файла: закрашено скачанное. Упавшие сегменты — красным.
+/// Полоса файла: закрашено скачанное, упавшие сегменты красным.
 class _SegmentMap extends CustomPainter {
   _SegmentMap(this.d, this.bg, this.fg, this.bad);
 
@@ -323,7 +472,7 @@ class _SegmentMap extends CustomPainter {
     canvas.drawRect(Rect.fromLTWH(0, 0, w, h), Paint()..color = bg);
     for (final s in d.segments) {
       final x0 = s.start / total * w;
-      final xp = (s.pos.clamp(s.start, s.end + 1)) / total * w;
+      final xp = s.pos.clamp(s.start, s.end + 1) / total * w;
       final x1 = (s.end + 1) / total * w;
       canvas.drawRect(Rect.fromLTRB(x0, 0, xp, h), Paint()..color = fg);
       if (s.failed) {
@@ -338,4 +487,195 @@ class _SegmentMap extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant _SegmentMap old) => true;
+}
+
+// ---------- настройки ----------
+
+class SettingsPage extends StatelessWidget {
+  const SettingsPage({
+    super.key,
+    required this.settings,
+    required this.manager,
+  });
+
+  final AppSettings settings;
+  final DownloadManager manager;
+
+  Future<void> _pickFolder(BuildContext context) async {
+    final messenger = ScaffoldMessenger.of(context);
+    final path = await FilePicker.platform.getDirectoryPath(
+      dialogTitle: 'Папка для загрузок',
+    );
+    if (path == null) return;
+    final ok = await manager.setBaseDir(path);
+    if (ok) {
+      await settings.setDownloadDir(path);
+      messenger.showSnackBar(const SnackBar(content: Text('Папка выбрана')));
+    } else {
+      messenger.showSnackBar(const SnackBar(
+        content: Text('Нет доступа к этой папке. Выберите другую.'),
+      ));
+    }
+  }
+
+  Future<void> _resetFolder() async {
+    await manager.setBaseDir(null);
+    await settings.setDownloadDir(null);
+  }
+
+  Widget _section(TextTheme tt, ColorScheme cs, String text) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(4, 16, 4, 8),
+      child: Text(
+        text,
+        style: tt.titleSmall?.copyWith(color: cs.primary, fontWeight: FontWeight.w600),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final tt = Theme.of(context).textTheme;
+
+    return Scaffold(
+      appBar: AppBar(title: const Text('Настройки')),
+      body: AppBackground(
+        child: ListenableBuilder(
+          listenable: Listenable.merge([settings, manager]),
+          builder: (context, _) => ListView(
+            padding: const EdgeInsets.fromLTRB(16, 8, 16, 32),
+            children: [
+              _section(tt, cs, 'Оформление'),
+              Glass(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    SegmentedButton<ThemeMode>(
+                      segments: const [
+                        ButtonSegment(
+                          value: ThemeMode.system,
+                          label: Text('Система'),
+                          icon: Icon(Icons.brightness_auto),
+                        ),
+                        ButtonSegment(
+                          value: ThemeMode.light,
+                          label: Text('Светлая'),
+                          icon: Icon(Icons.light_mode),
+                        ),
+                        ButtonSegment(
+                          value: ThemeMode.dark,
+                          label: Text('Тёмная'),
+                          icon: Icon(Icons.dark_mode),
+                        ),
+                      ],
+                      selected: {settings.themeMode},
+                      onSelectionChanged: (sel) =>
+                          settings.setThemeMode(sel.first),
+                    ),
+                    const SizedBox(height: 16),
+                    Text('Цвет акцента', style: tt.labelLarge),
+                    const SizedBox(height: 10),
+                    Wrap(
+                      spacing: 12,
+                      runSpacing: 12,
+                      children: [
+                        for (var i = 0; i < accentColors.length; i++)
+                          Tooltip(
+                            message: accentNames[i],
+                            child: GestureDetector(
+                              onTap: () => settings.setAccent(i),
+                              child: AnimatedContainer(
+                                duration: const Duration(milliseconds: 200),
+                                width: 40,
+                                height: 40,
+                                decoration: BoxDecoration(
+                                  color: accentColors[i],
+                                  shape: BoxShape.circle,
+                                  border: Border.all(
+                                    color: i == settings.accent
+                                        ? cs.onSurface
+                                        : Colors.transparent,
+                                    width: 3,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+              _section(tt, cs, 'Загрузки'),
+              Glass(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text('Потоков по умолчанию', style: tt.labelLarge),
+                    const SizedBox(height: 10),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: [
+                        for (final n in const [1, 2, 4, 8, 16])
+                          ChoiceChip(
+                            label: Text('$n'),
+                            selected: settings.connections == n,
+                            onSelected: (_) => settings.setConnections(n),
+                          ),
+                      ],
+                    ),
+                    const Divider(height: 28),
+                    ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      leading: const Icon(Icons.folder_outlined),
+                      title: const Text('Папка для готовых файлов'),
+                      subtitle: Text(
+                        manager.base.path,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      trailing: FilledButton.tonal(
+                        onPressed: () => _pickFolder(context),
+                        child: const Text('Выбрать'),
+                      ),
+                    ),
+                    if (settings.downloadDir != null)
+                      TextButton.icon(
+                        onPressed: _resetFolder,
+                        icon: const Icon(Icons.restore),
+                        label: const Text('Вернуть папку по умолчанию'),
+                      ),
+                  ],
+                ),
+              ),
+              _section(tt, cs, 'Браузер'),
+              Glass(
+                child: SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title:
+                      const Text('Открывать всплывающие вкладки в фоне'),
+                  subtitle: const Text(
+                    'Реклама откроется тихо. Ссылки, которые сайт откроет сам, '
+                    'тоже уйдут в фон: их можно найти в списке вкладок.',
+                  ),
+                  value: settings.bgPopups,
+                  onChanged: (v) => settings.setBgPopups(v),
+                ),
+              ),
+              _section(tt, cs, 'О приложении'),
+              Glass(
+                child: Text(
+                  'Prism Mobile $appVersion · бета\n'
+                  'MIT · github.com/FortoGraphy/prism-download-manager',
+                  style: tt.bodySmall,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
 }
