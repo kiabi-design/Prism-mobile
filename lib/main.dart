@@ -10,7 +10,7 @@ import 'engine.dart';
 import 'settings.dart';
 import 'theme.dart';
 
-const String appVersion = '0.6.0';
+const String appVersion = '0.7.0';
 
 final RegExp _shaRe = RegExp(r'^[0-9a-f]{64}$');
 
@@ -75,7 +75,7 @@ String fmtBytes(num b) {
   return '${v.toStringAsFixed(i == 0 ? 0 : 1)} ${u[i]}';
 }
 
-/// Время в виде ч:мм:сс или мм:сс. Для дней показывается количество часов.
+/// Время в виде ч:мм:сс или мм:сс.
 String fmtDuration(Duration d) {
   final total = d.inSeconds < 0 ? 0 : d.inSeconds;
   final h = total ~/ 3600;
@@ -209,16 +209,20 @@ class _HomePageState extends State<HomePage> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      body: AppBackground(
-        child: SafeArea(
-          child: ListenableBuilder(
-            listenable: Listenable.merge([s, m]),
-            builder: (context, _) => Column(
-              children: [
-                _header(context),
-                _inputCard(context),
-                Expanded(child: _list(context)),
-              ],
+      body: Listener(
+        behavior: HitTestBehavior.translucent,
+        onPointerDown: (_) => FocusManager.instance.primaryFocus?.unfocus(),
+        child: AppBackground(
+          child: SafeArea(
+            child: ListenableBuilder(
+              listenable: Listenable.merge([s, m]),
+              builder: (context, _) => Column(
+                children: [
+                  _header(context),
+                  _inputCard(context),
+                  Expanded(child: _list(context)),
+                ],
+              ),
             ),
           ),
         ),
@@ -407,7 +411,7 @@ class _Tile extends StatelessWidget {
       case DlStatus.checking:
         return 'Проверка…';
       case DlStatus.done:
-        return 'Готово · ${fmtBytes(d.total)}';
+        return 'Готово · ${fmtBytes(d.total)} · ${categoryFor(d.fileName)}';
     }
   }
 
@@ -519,6 +523,12 @@ class _Tile extends StatelessWidget {
                     tooltip: 'Проверить блоки',
                     icon: const Icon(Icons.verified_outlined),
                     onPressed: d.verify,
+                  ),
+                if (d.status == DlStatus.done && !d.busy)
+                  IconButton(
+                    tooltip: 'Ремонт: докачать повреждённые блоки',
+                    icon: const Icon(Icons.build_outlined),
+                    onPressed: d.blockCount > 0 ? d.verify : null,
                   ),
                 if (!d.busy)
                   IconButton(
@@ -754,6 +764,13 @@ class SettingsPage extends StatelessWidget {
                         label: const Text('Вернуть папку по умолчанию'),
                       ),
                     const SizedBox(height: 4),
+                    Text(
+                      'Внутри папки файлы раскладываются по категориям: '
+                      'Архивы, Игры и программы, Видео, Музыка, Документы, '
+                      'Модели ИИ, Прочее.',
+                      style: tt.bodySmall,
+                    ),
+                    const SizedBox(height: 8),
                     Text(
                       'Внешние папки на iPhone и в LiveContainer могут не '
                       'работать. Если загрузки не сохраняются, верните папку '
