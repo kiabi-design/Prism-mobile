@@ -1,6 +1,8 @@
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:share_plus/share_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
@@ -42,23 +44,35 @@ String _baseHost(String host) {
 }
 
 /// Скрипт страницы.
-/// - window.open не открывает окно, а сообщает адрес в Dart (тип popup).
-/// - клик по ссылке сообщает адрес в Dart (тип link), чтобы отличать
-///   переход, который выбрал пользователь, от перехода, который сделал сайт.
+/// - window.open не открывает окно, а сообщает адрес в Dart (popup).
+/// - клик по ссылке сообщает адрес (link), чтобы отличать выбор пользователя от сайта.
 /// - ссылка target=_blank на другой сайт блокируется и считается popup.
-/// - ссылка target=_blank на том же сайте открывается в текущей вкладке.
+/// - долгое нажатие (0.5 с) или долгий тап по ссылке — longpress, открывается меню.
 const String _guardJs = r'''
 (function () {
   if (window.__prismGuard) return;
   window.__prismGuard = true;
+  var suppressUntil = 0;
+
+  function post(obj) {
+    try { PrismPopup.postMessage(JSON.stringify(obj)); } catch (e) {}
+  }
+  function linkOf(t) {
+    return t && t.closest ? t.closest('a[href]') : null;
+  }
+
   window.open = function (u) {
-    try {
-      PrismPopup.postMessage(JSON.stringify({ type: 'popup', url: String(u || '') }));
-    } catch (e) {}
+    post({ type: 'popup', url: String(u || '') });
     return null;
   };
+
   document.addEventListener('click', function (e) {
-    var a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
+    if (Date.now() < suppressUntil) {
+      e.preventDefault();
+      e.stopPropagation();
+      return;
+    }
+    var a = linkOf(e.target);
     if (!a) return;
     var href = a.href;
     var cross = false;
@@ -66,16 +80,51 @@ const String _guardJs = r'''
     if (a.target === '_blank') {
       if (cross) {
         e.preventDefault();
-        try {
-          PrismPopup.postMessage(JSON.stringify({ type: 'popup', url: href }));
-        } catch (err) {}
+        post({ type: 'popup', url: href });
         return;
       }
       a.target = '_self';
     }
-    try {
-      PrismPopup.postMessage(JSON.stringify({ type: 'link', url: href }));
-    } catch (err) {}
+    post({ type: 'link', url: href });
+  }, true);
+
+  var timer = null, startX = 0, startY = 0, pressHref = null;
+  document.addEventListener('touchstart', function (e) {
+    var a = linkOf(e.target);
+    pressHref = a ? a.href : null;
+    if (!pressHref || !e.touches || !e.touches.length) return;
+    startX = e.touches[0].clientX;
+    startY = e.touches[0].clientY;
+    clearTimeout(timer);
+    timer = setTimeout(function () {
+      if (!pressHref) return;
+      suppressUntil = Date.now() + 1000;
+      post({ type: 'longpress', url: pressHref });
+      pressHref = null;
+    }, 500);
+  }, { passive: true, capture: true });
+
+  document.addEventListener('touchmove', function (e) {
+    if (!e.touches || !e.touches.length) return;
+    var t = e.touches[0];
+    if (Math.abs(t.clientX - startX) > 10 || Math.abs(t.clientY - startY) > 10) {
+      clearTimeout(timer);
+      pressHref = null;
+    }
+  }, { passive: true, capture: true });
+
+  ['touchend', 'touchcancel'].forEach(function (ev) {
+    document.addEventListener(ev, function () {
+      clearTimeout(timer);
+    }, { passive: true, capture: true });
+  });
+
+  document.addEventListener('contextmenu', function (e) {
+    var a = linkOf(e.target);
+    if (!a) return;
+    e.preventDefault();
+    suppressUntil = Date.now() + 1000;
+    post({ type: 'longpress', url: a.href });
   }, true);
 })();
 ''';
@@ -119,7 +168,6 @@ class BrowserTab {
   String? error;
 
   /// true, когда загрузку начал пользователь (адрес, поиск, открыто по его выбору).
-  /// В это время переходы не блокируются, чтобы работали редиректы.
   bool trusted = false;
 
   /// Ссылки, по которым пользователь нажал, и время клика (мс).
@@ -273,7 +321,6 @@ class _BrowserPageState extends State<BrowserPage> {
   }
 
   /// Разрешён ли главный переход без участия пользователя.
-  /// Разрешён переход на тот же сайт и переход по ссылке, на которую нажали.
   bool _allowedNav(BrowserTab tab, Uri u) {
     if (u.host.isEmpty) return true;
     final cur = Uri.tryParse(tab.url);
@@ -301,12 +348,74 @@ class _BrowserPageState extends State<BrowserPage> {
       return;
     }
     if (abs.scheme != 'http' && abs.scheme != 'https') return;
+    final full = abs.toString();
 
     if (type == 'link') {
-      tab.clickedLinks[abs.toString()] = DateTime.now().millisecondsSinceEpoch;
+      tab.clickedLinks[full] = DateTime.now().millisecondsSinceEpoch;
     } else if (type == 'popup') {
-      _blockedPopup(tab, abs.toString());
+      _blockedPopup(tab, full);
+    } else if (type == 'longpress') {
+      _showLinkMenu(tab, full);
     }
+  }
+
+  /// Меню по долгому нажатию на ссылку.
+  void _showLinkMenu(BrowserTab tab, String url) {
+    if (!mounted) return;
+    showModalBottomSheet(
+      context: context,
+      builder: (sheetCtx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
+              child: Text(
+                url,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+            ),
+            ListTile(
+              leading: const Icon(Icons.open_in_new),
+              title: const Text('Открыть в новой вкладке'),
+              onTap: () {
+                Navigator.pop(sheetCtx);
+                _openTab(url, opener: tab, openedBySite: false, focus: true);
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.share),
+              title: const Text('Поделиться'),
+              onTap: () {
+                Navigator.pop(sheetCtx);
+                Share.share(url);
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.copy),
+              title: const Text('Копировать ссылку'),
+              onTap: () {
+                Navigator.pop(sheetCtx);
+                Clipboard.setData(ClipboardData(text: url));
+                _snack('Ссылка скопирована');
+              },
+            ),
+            if (fileLinkRe.hasMatch(url))
+              ListTile(
+                leading: const Icon(Icons.download),
+                title: const Text('Скачать через Prism'),
+                onTap: () {
+                  Navigator.pop(sheetCtx);
+                  _askDownload(url, referer: tab.url, ua: tab.ua);
+                },
+              ),
+          ],
+        ),
+      ),
+    );
   }
 
   /// Всплывающее окно заблокировано. Пользователь может открыть его вручную.
@@ -397,6 +506,18 @@ class _BrowserPageState extends State<BrowserPage> {
     final t = input.trim();
     if (t.isEmpty) return;
     _load(_cur, resolveBrowserInput(t));
+  }
+
+  /// Кнопка «домой»: возвращает на экран загрузок из любой страницы.
+  void _goHome() {
+    Navigator.of(context).popUntil((r) => r.isFirst);
+  }
+
+  void _reload() {
+    if (_cur.loaded) {
+      _cur.trusted = true;
+      _cur.controller.reload();
+    }
   }
 
   Future<void> _scan() async {
@@ -684,22 +805,35 @@ class _BrowserPageState extends State<BrowserPage> {
       },
       child: Scaffold(
         appBar: AppBar(
-          title: TextField(
-            controller: _addr,
-            keyboardType: TextInputType.text,
-            textInputAction: TextInputAction.go,
-            decoration: const InputDecoration(
-              hintText: 'Поиск или адрес',
-              border: InputBorder.none,
-              isDense: true,
+          title: ValueListenableBuilder<TextEditingValue>(
+            valueListenable: _addr,
+            builder: (context, value, _) => TextField(
+              controller: _addr,
+              keyboardType: TextInputType.url,
+              textInputAction: TextInputAction.go,
+              autocorrect: false,
+              enableSuggestions: false,
+              textCapitalization: TextCapitalization.none,
+              decoration: InputDecoration(
+                hintText: 'Поиск или адрес',
+                border: InputBorder.none,
+                isDense: true,
+                suffixIcon: value.text.isEmpty
+                    ? null
+                    : IconButton(
+                        tooltip: 'Очистить',
+                        icon: const Icon(Icons.clear),
+                        onPressed: () => _addr.clear(),
+                      ),
+              ),
+              onSubmitted: _go,
             ),
-            onSubmitted: _go,
           ),
           actions: [
             IconButton(
-              tooltip: 'Найти файлы на странице',
-              icon: const Icon(Icons.travel_explore),
-              onPressed: _scan,
+              tooltip: 'На главный экран (загрузки)',
+              icon: const Icon(Icons.home_outlined),
+              onPressed: _goHome,
             ),
             IconButton(
               tooltip: 'Вкладки',
@@ -709,15 +843,22 @@ class _BrowserPageState extends State<BrowserPage> {
               ),
               onPressed: _showTabs,
             ),
-            IconButton(
-              tooltip: 'Обновить',
-              icon: const Icon(Icons.refresh),
-              onPressed: () {
-                if (_cur.loaded) {
-                  _cur.trusted = true;
-                  _cur.controller.reload();
-                }
+            PopupMenuButton<String>(
+              tooltip: 'Ещё',
+              onSelected: (v) {
+                if (v == 'scan') _scan();
+                if (v == 'reload') _reload();
               },
+              itemBuilder: (_) => const [
+                PopupMenuItem(
+                  value: 'scan',
+                  child: Text('Найти файлы на странице'),
+                ),
+                PopupMenuItem(
+                  value: 'reload',
+                  child: Text('Обновить страницу'),
+                ),
+              ],
             ),
           ],
           bottom: (_cur.loading > 0 && _cur.loading < 1)
@@ -727,11 +868,15 @@ class _BrowserPageState extends State<BrowserPage> {
                 )
               : null,
         ),
-        body: Column(
-          children: [
-            if (_cur.openedBySite) _siteBanner(),
-            Expanded(child: _content()),
-          ],
+        body: Listener(
+          behavior: HitTestBehavior.translucent,
+          onPointerDown: (_) => FocusManager.instance.primaryFocus?.unfocus(),
+          child: Column(
+            children: [
+              if (_cur.openedBySite) _siteBanner(),
+              Expanded(child: _content()),
+            ],
+          ),
         ),
       ),
     );
