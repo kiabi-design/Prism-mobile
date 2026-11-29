@@ -15,10 +15,23 @@ final RegExp fileLinkRe = RegExp(
 );
 
 const String kHome = 'https://www.google.com/';
+const String _bgPopupsKey = 'browser_background_popups';
 const String _sessionKey = 'browser_session';
 const String _historyKey = 'browser_history';
 const int _maxTabs = 30;
 const int _maxHistory = 500;
+
+/// Настройка для совместимости с экраном настроек.
+/// Сейчас на неё ничего не влияет: всплывающие окна всегда открываются вкладкой, как в JetBird.
+Future<bool> loadBackgroundPopups() async {
+  final p = await SharedPreferences.getInstance();
+  return p.getBool(_bgPopupsKey) ?? false;
+}
+
+Future<void> saveBackgroundPopups(bool value) async {
+  final p = await SharedPreferences.getInstance();
+  await p.setBool(_bgPopupsKey, value);
+}
 
 /// Разбор строки адреса:
 /// 1) полная ссылка http(s) открывается как есть;
