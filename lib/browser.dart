@@ -14,13 +14,16 @@ final RegExp fileLinkRe = RegExp(
   caseSensitive: false,
 );
 
-const String _bgPopupsKey = 'browser_background_popups';
+const String kHome = 'https://www.google.com/';
+const String _sessionKey = 'browser_session';
+const String _historyKey = 'browser_history';
 const int _maxTabs = 30;
+const int _maxHistory = 500;
 
-/// Разбор строки адреса, как в JetBird:
+/// Разбор строки адреса:
 /// 1) полная ссылка http(s) открывается как есть;
 /// 2) строка без пробелов с точкой (example.com) получает https://;
-/// 3) всё остальное (например, superpsx) уходит в поиск Google.
+/// 3) всё остальное уходит в поиск Google.
 Uri resolveBrowserInput(String input) {
   final t = input.trim();
   if (t.startsWith('http://') || t.startsWith('https://')) {
@@ -36,18 +39,28 @@ Uri resolveBrowserInput(String input) {
   );
 }
 
-/// Домен без поддоменов: www.example.com -> example.com.
-String _baseHost(String host) {
-  final p = host.toLowerCase().split('.');
-  if (p.length <= 2) return host.toLowerCase();
-  return p.sublist(p.length - 2).join('.');
+/// Домен без поддоменов, как siteKey в JetBird: www.example.com -> example.com.
+String _siteKey(String? host) {
+  if (host == null || host.isEmpty) return '';
+  var v = host.toLowerCase();
+  if (v.startsWith('www.')) v = v.substring(4);
+  final parts = v.split('.');
+  if (parts.length <= 2) return v;
+  final tld = parts[parts.length - 1];
+  final sld = parts[parts.length - 2];
+  if (parts.length >= 3 && tld.length == 2 && sld.length <= 3) {
+    return parts.sublist(parts.length - 3).join('.');
+  }
+  return parts.sublist(parts.length - 2).join('.');
 }
 
-/// Скрипт страницы.
-/// - window.open не открывает окно, а сообщает адрес в Dart (popup).
-/// - клик по ссылке сообщает адрес (link), чтобы отличать выбор пользователя от сайта.
-/// - ссылка target=_blank на другой сайт блокируется и считается popup.
-/// - долгое нажатие (0.5 с) или долгий тап по ссылке — longpress, открывается меню.
+/// Скрипт страницы (логика как у JetBird):
+/// - window.open создаёт новую вкладку приложения, страница-источник остаётся.
+///   Возвращается объект окна, чтобы скрипты сайта считали открытие успешным.
+/// - window.close закрывает вкладку, если её открыл сайт.
+/// - target=_blank на том же сайте открывается в текущей вкладке,
+///   на другом сайте — в новой вкладке.
+/// - долгое нажатие (0.5 с) по ссылке открывает меню.
 const String _guardJs = r'''
 (function () {
   if (window.__prismGuard) return;
@@ -60,10 +73,27 @@ const String _guardJs = r'''
   function linkOf(t) {
     return t && t.closest ? t.closest('a[href]') : null;
   }
+  function sameSite(href) {
+    try {
+      var h = new URL(href).hostname.replace(/^www\./, '');
+      var c = location.hostname.replace(/^www\./, '');
+      return h === c;
+    } catch (e) { return false; }
+  }
 
   window.open = function (u) {
     post({ type: 'popup', url: String(u || '') });
-    return null;
+    return {
+      closed: false,
+      close: function () { this.closed = true; },
+      focus: function () {},
+      blur: function () {},
+      postMessage: function () {}
+    };
+  };
+
+  window.close = function () {
+    post({ type: 'close' });
   };
 
   document.addEventListener('click', function (e) {
@@ -74,18 +104,14 @@ const String _guardJs = r'''
     }
     var a = linkOf(e.target);
     if (!a) return;
-    var href = a.href;
-    var cross = false;
-    try { cross = new URL(href).hostname !== location.hostname; } catch (err) {}
     if (a.target === '_blank') {
-      if (cross) {
+      if (sameSite(a.href)) {
+        a.target = '_self';
+      } else {
         e.preventDefault();
-        post({ type: 'popup', url: href });
-        return;
+        post({ type: 'popup', url: a.href });
       }
-      a.target = '_self';
     }
-    post({ type: 'link', url: href });
   }, true);
 
   var timer = null, startX = 0, startY = 0, pressHref = null;
@@ -129,16 +155,6 @@ const String _guardJs = r'''
 })();
 ''';
 
-Future<bool> loadBackgroundPopups() async {
-  final p = await SharedPreferences.getInstance();
-  return p.getBool(_bgPopupsKey) ?? false;
-}
-
-Future<void> saveBackgroundPopups(bool value) async {
-  final p = await SharedPreferences.getInstance();
-  await p.setBool(_bgPopupsKey, value);
-}
-
 Future<String> _jsString(WebViewController c, String expr) async {
   final raw = await c.runJavaScriptReturningResult(expr);
   var s = raw.toString();
@@ -147,6 +163,204 @@ Future<String> _jsString(WebViewController c, String expr) async {
   }
   return s;
 }
+
+// ---------- история ----------
+
+class HistoryEntry {
+  HistoryEntry(this.url, this.title, this.time);
+
+  final String url;
+  final String title;
+  final int time;
+
+  Map<String, dynamic> toJson() => {'url': url, 'title': title, 'time': time};
+
+  factory HistoryEntry.fromJson(Map<String, dynamic> j) => HistoryEntry(
+        j['url'] as String,
+        (j['title'] ?? '') as String,
+        j['time'] as int,
+      );
+}
+
+Future<List<HistoryEntry>> loadHistory() async {
+  final p = await SharedPreferences.getInstance();
+  final raw = p.getString(_historyKey);
+  if (raw == null) return [];
+  try {
+    return (jsonDecode(raw) as List)
+        .map((e) => HistoryEntry.fromJson(e as Map<String, dynamic>))
+        .toList();
+  } catch (_) {
+    return [];
+  }
+}
+
+Future<void> saveHistory(List<HistoryEntry> list) async {
+  final p = await SharedPreferences.getInstance();
+  await p.setString(
+    _historyKey,
+    jsonEncode(list.map((e) => e.toJson()).toList()),
+  );
+}
+
+Future<void> _addHistory(String url, String? title) async {
+  if (!url.startsWith('http')) return;
+  final list = await loadHistory();
+  if (list.isNotEmpty && list.first.url == url) return;
+  list.insert(
+    0,
+    HistoryEntry(url, title ?? '', DateTime.now().millisecondsSinceEpoch),
+  );
+  if (list.length > _maxHistory) list.removeRange(_maxHistory, list.length);
+  await saveHistory(list);
+}
+
+class BrowserHistoryPage extends StatefulWidget {
+  const BrowserHistoryPage({super.key});
+
+  @override
+  State<BrowserHistoryPage> createState() => _BrowserHistoryPageState();
+}
+
+class _BrowserHistoryPageState extends State<BrowserHistoryPage> {
+  List<HistoryEntry> _items = [];
+  String _q = '';
+  bool _loaded = false;
+
+  @override
+  void initState() {
+    super.initState();
+    loadHistory().then((v) {
+      if (mounted) {
+        setState(() {
+          _items = v;
+          _loaded = true;
+        });
+      }
+    });
+  }
+
+  static String _two(int n) => n.toString().padLeft(2, '0');
+
+  Future<void> _clearAll() async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: const Text('Очистить историю?'),
+        content: const Text('Все записи будут удалены.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(c, false),
+            child: const Text('Нет'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(c, true),
+            child: const Text('Очистить'),
+          ),
+        ],
+      ),
+    );
+    if (ok == true) {
+      setState(() => _items.clear());
+      await saveHistory(_items);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final tt = Theme.of(context).textTheme;
+    final q = _q.toLowerCase();
+    final shown = _items
+        .where((e) =>
+            q.isEmpty ||
+            e.url.toLowerCase().contains(q) ||
+            e.title.toLowerCase().contains(q))
+        .toList();
+
+    final rows = <Widget>[];
+    String? lastDay;
+    for (final e in shown) {
+      final d = DateTime.fromMillisecondsSinceEpoch(e.time);
+      final day = '${_two(d.day)}.${_two(d.month)}.${d.year}';
+      if (day != lastDay) {
+        rows.add(Padding(
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+          child: Text(day, style: tt.labelLarge),
+        ));
+        lastDay = day;
+      }
+      rows.add(Dismissible(
+        key: ValueKey('${e.time}|${e.url}'),
+        direction: DismissDirection.endToStart,
+        background: Container(
+          color: Theme.of(context).colorScheme.errorContainer,
+          alignment: Alignment.centerRight,
+          padding: const EdgeInsets.only(right: 20),
+          child: const Icon(Icons.delete_outline),
+        ),
+        onDismissed: (_) {
+          setState(() => _items.remove(e));
+          saveHistory(_items);
+        },
+        child: ListTile(
+          title: Text(
+            e.title.isEmpty ? e.url : e.title,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          ),
+          subtitle: Text(
+            '${e.url}\n${_two(d.hour)}:${_two(d.minute)}',
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+          ),
+          onTap: () => Navigator.pop(context, e.url),
+        ),
+      ));
+    }
+
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('История'),
+        actions: [
+          if (_items.isNotEmpty)
+            IconButton(
+              tooltip: 'Очистить историю',
+              icon: const Icon(Icons.delete_sweep_outlined),
+              onPressed: _clearAll,
+            ),
+        ],
+      ),
+      body: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+            child: TextField(
+              decoration: const InputDecoration(
+                hintText: 'Поиск в истории',
+                prefixIcon: Icon(Icons.search),
+                isDense: true,
+                border: OutlineInputBorder(),
+              ),
+              onChanged: (v) => setState(() => _q = v),
+            ),
+          ),
+          Expanded(
+            child: !_loaded
+                ? const Center(child: CircularProgressIndicator())
+                : shown.isEmpty
+                    ? const Center(child: Text('История пуста'))
+                    : ListView(
+                        padding: const EdgeInsets.only(bottom: 24),
+                        children: rows,
+                      ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+// ---------- браузер ----------
 
 class BrowserTab {
   BrowserTab({
@@ -166,12 +380,6 @@ class BrowserTab {
   double loading = 0;
   String ua = '';
   String? error;
-
-  /// true, когда загрузку начал пользователь (адрес, поиск, открыто по его выбору).
-  bool trusted = false;
-
-  /// Ссылки, по которым пользователь нажал, и время клика (мс).
-  final Map<String, int> clickedLinks = {};
 }
 
 class FoundLink {
@@ -187,7 +395,7 @@ class BrowserPage extends StatefulWidget {
     required this.onDownload,
   });
 
-  /// null или пусто — браузер открывается пустым, адрес вводится вручную.
+  /// Адрес, который открыть в новой вкладке. null — восстановить прошлые вкладки.
   final String? startUrl;
   final void Function(String url, Map<String, String> headers) onDownload;
 
@@ -199,6 +407,7 @@ class _BrowserPageState extends State<BrowserPage> {
   final List<BrowserTab> _tabs = [];
   int _active = 0;
   int _nextId = 1;
+  bool _ready = false;
   final _addr = TextEditingController();
 
   BrowserTab get _cur => _tabs[_active];
@@ -206,13 +415,7 @@ class _BrowserPageState extends State<BrowserPage> {
   @override
   void initState() {
     super.initState();
-    final start = (widget.startUrl ?? '').trim();
-    final first = _makeTab(
-      start.isEmpty ? null : resolveBrowserInput(start).toString(),
-      openedBySite: false,
-    );
-    _tabs.add(first);
-    _addr.text = first.url;
+    _restore(widget.startUrl);
   }
 
   @override
@@ -231,6 +434,7 @@ class _BrowserPageState extends State<BrowserPage> {
     String? url, {
     int? openerId,
     required bool openedBySite,
+    bool lazy = false,
   }) {
     late final BrowserTab tab;
     final c = WebViewController()
@@ -253,18 +457,26 @@ class _BrowserPageState extends State<BrowserPage> {
         onPageFinished: (u) async {
           tab.url = u;
           tab.loading = 0;
-          tab.trusted = false;
           if (_isCur(tab)) _addr.text = u;
           await _injectGuard(tab);
           try {
             tab.ua = await _jsString(tab.controller, 'navigator.userAgent');
           } catch (_) {}
-          _refresh();
+          if (!tab.openedBySite) {
+            String? title;
+            try {
+              title = await tab.controller.getTitle();
+            } catch (_) {}
+            await _addHistory(u, title);
+          }
+          if (mounted) {
+            _saveSession();
+            _refresh();
+          }
         },
         onWebResourceError: (err) {
           if (err.isForMainFrame ?? false) {
             tab.loading = 0;
-            tab.trusted = false;
             tab.error = err.description;
             _refresh();
           }
@@ -285,13 +497,8 @@ class _BrowserPageState extends State<BrowserPage> {
             _askDownload(req.url, referer: tab.url, ua: tab.ua);
             return NavigationDecision.prevent;
           }
-          // Переходы внутри iframe не трогаем: реклама часто живёт там.
-          if (!req.isMainFrame) return NavigationDecision.navigate;
-          if (tab.trusted || _allowedNav(tab, u)) {
-            return NavigationDecision.navigate;
-          }
-          _blockedNav(tab, u);
-          return NavigationDecision.prevent;
+          // Как в JetBird: переходы не блокируются.
+          return NavigationDecision.navigate;
         },
       ));
 
@@ -302,12 +509,11 @@ class _BrowserPageState extends State<BrowserPage> {
       openedBySite: openedBySite,
       openerId: openerId,
     );
-    if (url != null && url.isNotEmpty) {
+    if (url != null && url.isNotEmpty && !lazy) {
       tab.loaded = true;
-      tab.trusted = true;
       try {
         c.loadRequest(Uri.parse(url));
-      } catch (e) {
+      } catch (_) {
         tab.error = 'Неверный адрес: $url';
       }
     }
@@ -320,16 +526,6 @@ class _BrowserPageState extends State<BrowserPage> {
     } catch (_) {}
   }
 
-  /// Разрешён ли главный переход без участия пользователя.
-  bool _allowedNav(BrowserTab tab, Uri u) {
-    if (u.host.isEmpty) return true;
-    final cur = Uri.tryParse(tab.url);
-    if (cur == null || cur.host.isEmpty) return true;
-    if (_baseHost(u.host) == _baseHost(cur.host)) return true;
-    final t = tab.clickedLinks[u.toString()];
-    return t != null && DateTime.now().millisecondsSinceEpoch - t < 3000;
-  }
-
   void _onMessage(BrowserTab tab, String raw) {
     final Map<String, dynamic> data;
     try {
@@ -338,6 +534,13 @@ class _BrowserPageState extends State<BrowserPage> {
       return;
     }
     final type = data['type'];
+
+    if (type == 'close') {
+      // window.close(): закрываем только вкладки, которые открыл сайт.
+      if (tab.openedBySite) _closeTab(tab);
+      return;
+    }
+
     final url = (data['url'] as String?) ?? '';
     if (url.isEmpty) return;
 
@@ -350,10 +553,9 @@ class _BrowserPageState extends State<BrowserPage> {
     if (abs.scheme != 'http' && abs.scheme != 'https') return;
     final full = abs.toString();
 
-    if (type == 'link') {
-      tab.clickedLinks[full] = DateTime.now().millisecondsSinceEpoch;
-    } else if (type == 'popup') {
-      _blockedPopup(tab, full);
+    if (type == 'popup') {
+      // Как в JetBird: новое окно — новая вкладка, открывшая страница остаётся.
+      _openTab(full, opener: tab, openedBySite: true, focus: true);
     } else if (type == 'longpress') {
       _showLinkMenu(tab, full);
     }
@@ -418,27 +620,22 @@ class _BrowserPageState extends State<BrowserPage> {
     );
   }
 
-  /// Всплывающее окно заблокировано. Пользователь может открыть его вручную.
-  void _blockedPopup(BrowserTab opener, String url) {
-    _notice(
-      'Заблокировано всплывающее окно',
-      actionLabel: 'Открыть',
-      onAction: () => _openTab(
-        url,
-        opener: opener,
-        openedBySite: true,
-        focus: true,
-      ),
-    );
+  /// Загружает адрес в текущую вкладку.
+  void _load(BrowserTab tab, Uri u) {
+    tab.loaded = true;
+    tab.error = null;
+    tab.url = u.toString();
+    if (_isCur(tab)) _addr.text = u.toString();
+    tab.controller.loadRequest(u);
+    _refresh();
+    _saveSession();
   }
 
-  /// Переход на другой сайт без участия пользователя заблокирован.
-  void _blockedNav(BrowserTab tab, Uri u) {
-    _notice(
-      'Переход на ${u.host} заблокирован',
-      actionLabel: 'Открыть',
-      onAction: () => _load(tab, u),
-    );
+  /// Восстановленные вкладки загружаются при первом показе.
+  void _ensureLoaded(BrowserTab t) {
+    if (!t.loaded && t.url.isNotEmpty) {
+      _load(t, Uri.parse(t.url));
+    }
   }
 
   void _openTab(
@@ -457,47 +654,123 @@ class _BrowserPageState extends State<BrowserPage> {
       if (focus) _active = _tabs.length - 1;
     });
     if (focus) _addr.text = url;
+    _saveSession();
   }
 
-  /// Загружает адрес по выбору пользователя.
-  void _load(BrowserTab tab, Uri u) {
-    tab.loaded = true;
-    tab.error = null;
-    tab.trusted = true;
-    tab.url = u.toString();
-    if (_isCur(tab)) _addr.text = u.toString();
-    tab.controller.loadRequest(u);
-    _refresh();
+  void _newTab() {
+    if (_tabs.length >= _maxTabs) {
+      _snack('Слишком много вкладок');
+      return;
+    }
+    final t = _makeTab(kHome, openedBySite: false);
+    setState(() {
+      _tabs.add(t);
+      _active = _tabs.length - 1;
+    });
+    _addr.text = kHome;
+    _saveSession();
+  }
+
+  void _closeAllTabs() {
+    setState(() {
+      _tabs.clear();
+      _active = 0;
+    });
+    _newTab();
   }
 
   void _switchTo(BrowserTab t) {
     final i = _tabs.indexOf(t);
     if (i < 0) return;
     setState(() => _active = i);
+    _ensureLoaded(t);
     _addr.text = t.url;
+    _saveSession();
   }
 
-  /// Закрывает вкладку. Если закрыта текущая, открывается её источник.
+  /// Закрывает вкладку. Если закрыта текущая, открывается та, что её открыла.
   void _closeTab(BrowserTab t) {
     final i = _tabs.indexOf(t);
     if (i < 0) return;
     final wasCur = i == _active;
     setState(() {
       _tabs.removeAt(i);
-      if (_tabs.isEmpty) return;
-      if (wasCur) {
-        final oi = t.openerId == null
-            ? -1
-            : _tabs.indexWhere((x) => x.id == t.openerId);
-        _active = oi >= 0 ? oi : (i > 0 ? i - 1 : 0);
-      } else if (i < _active) {
-        _active--;
+      if (_tabs.isNotEmpty) {
+        if (wasCur) {
+          final oi = t.openerId == null
+              ? -1
+              : _tabs.indexWhere((x) => x.id == t.openerId);
+          _active = oi >= 0 ? oi : (i > 0 ? i - 1 : 0);
+        } else if (i < _active) {
+          _active--;
+        }
       }
     });
     if (_tabs.isEmpty) {
-      Navigator.pop(context);
+      _newTab();
       return;
     }
+    _ensureLoaded(_cur);
+    _addr.text = _cur.url;
+    _saveSession();
+  }
+
+  /// Сохраняет открытые вкладки пользователя (вкладки от сайта не сохраняются).
+  Future<void> _saveSession() async {
+    final list = _tabs.where((t) => !t.openedBySite && t.url.isNotEmpty).toList();
+    final idx = list.indexWhere((t) => identical(t, _cur));
+    final p = await SharedPreferences.getInstance();
+    await p.setString(
+      _sessionKey,
+      jsonEncode({
+        'urls': list.map((t) => t.url).toList(),
+        'active': idx < 0 ? 0 : idx,
+      }),
+    );
+  }
+
+  Future<void> _restore(String? startUrl) async {
+    final p = await SharedPreferences.getInstance();
+    final start = (startUrl ?? '').trim();
+
+    final saved = <String>[];
+    var savedActive = 0;
+    final raw = p.getString(_sessionKey);
+    if (raw != null) {
+      try {
+        final m = jsonDecode(raw) as Map<String, dynamic>;
+        saved.addAll((m['urls'] as List).cast<String>());
+        savedActive = (m['active'] as int?) ?? 0;
+      } catch (_) {
+        saved.clear();
+      }
+    }
+    if (!mounted) return;
+
+    final tabs = <BrowserTab>[
+      for (final u in saved.take(_maxTabs))
+        _makeTab(u, openedBySite: false, lazy: true),
+    ];
+    var active =
+        tabs.isEmpty ? 0 : savedActive.clamp(0, tabs.length - 1).toInt();
+    if (start.isNotEmpty) {
+      tabs.add(_makeTab(
+        resolveBrowserInput(start).toString(),
+        openedBySite: false,
+      ));
+      active = tabs.length - 1;
+    } else if (tabs.isEmpty) {
+      tabs.add(_makeTab(kHome, openedBySite: false));
+    }
+
+    setState(() {
+      _tabs
+        ..clear()
+        ..addAll(tabs);
+      _active = active;
+      _ready = true;
+    });
+    _ensureLoaded(_cur);
     _addr.text = _cur.url;
   }
 
@@ -513,11 +786,37 @@ class _BrowserPageState extends State<BrowserPage> {
     Navigator.of(context).popUntil((r) => r.isFirst);
   }
 
-  void _reload() {
-    if (_cur.loaded) {
-      _cur.trusted = true;
-      _cur.controller.reload();
+  /// Назад: сначала по истории вкладки, потом закрыть вкладку от сайта.
+  Future<void> _handleBack({bool leave = true}) async {
+    if (await _cur.controller.canGoBack()) {
+      _cur.controller.goBack();
+      return;
     }
+    if (_cur.openedBySite && _tabs.length > 1) {
+      _closeTab(_cur);
+      return;
+    }
+    if (leave && mounted) Navigator.pop(context);
+  }
+
+  Future<void> _forward() async {
+    if (await _cur.controller.canGoForward()) {
+      _cur.controller.goForward();
+    }
+  }
+
+  Future<void> _openHistory() async {
+    final url = await Navigator.push<String>(
+      context,
+      MaterialPageRoute(builder: (_) => const BrowserHistoryPage()),
+    );
+    if (url != null && url.isNotEmpty) {
+      _load(_cur, Uri.parse(url));
+    }
+  }
+
+  void _reload() {
+    if (_cur.loaded) _cur.controller.reload();
   }
 
   Future<void> _scan() async {
@@ -632,6 +931,31 @@ class _BrowserPageState extends State<BrowserPage> {
                   _switchTo(t);
                 },
               ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: FilledButton.icon(
+                      onPressed: () {
+                        Navigator.pop(sheetCtx);
+                        _newTab();
+                      },
+                      icon: const Icon(Icons.add),
+                      label: const Text('Новая вкладка'),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  TextButton(
+                    onPressed: () {
+                      Navigator.pop(sheetCtx);
+                      _closeAllTabs();
+                    },
+                    child: const Text('Закрыть все'),
+                  ),
+                ],
+              ),
+            ),
           ],
         ),
       ),
@@ -667,24 +991,15 @@ class _BrowserPageState extends State<BrowserPage> {
     );
   }
 
-  void _notice(
-    String text, {
-    String? actionLabel,
-    VoidCallback? onAction,
-  }) {
+  void _snack(String text) {
     if (!mounted) return;
     final messenger = ScaffoldMessenger.of(context);
     messenger.hideCurrentSnackBar();
     messenger.showSnackBar(SnackBar(
       content: Text(text),
-      duration: const Duration(seconds: 4),
-      action: actionLabel == null
-          ? null
-          : SnackBarAction(label: actionLabel, onPressed: onAction ?? () {}),
+      duration: const Duration(seconds: 3),
     ));
   }
-
-  void _snack(String text) => _notice(text);
 
   Widget _siteBanner() {
     return Material(
@@ -772,7 +1087,6 @@ class _BrowserPageState extends State<BrowserPage> {
                 onPressed: () {
                   t.error = null;
                   if (t.loaded) {
-                    t.trusted = true;
                     t.controller.reload();
                   } else {
                     _load(t, Uri.parse(t.url));
@@ -789,22 +1103,21 @@ class _BrowserPageState extends State<BrowserPage> {
 
   @override
   Widget build(BuildContext context) {
+    if (!_ready) {
+      return Scaffold(
+        appBar: AppBar(title: const Text('Браузер')),
+        body: const Center(child: CircularProgressIndicator()),
+      );
+    }
     return PopScope(
       canPop: false,
       onPopInvokedWithResult: (didPop, _) async {
         if (didPop) return;
-        if (await _cur.controller.canGoBack()) {
-          _cur.controller.goBack();
-          return;
-        }
-        if (_cur.openedBySite && _tabs.length > 1) {
-          _closeTab(_cur);
-          return;
-        }
-        if (context.mounted) Navigator.pop(context);
+        await _handleBack(leave: true);
       },
       child: Scaffold(
         appBar: AppBar(
+          titleSpacing: 0,
           title: ValueListenableBuilder<TextEditingValue>(
             valueListenable: _addr,
             builder: (context, value, _) => TextField(
@@ -830,19 +1143,6 @@ class _BrowserPageState extends State<BrowserPage> {
             ),
           ),
           actions: [
-            IconButton(
-              tooltip: 'На главный экран (загрузки)',
-              icon: const Icon(Icons.home_outlined),
-              onPressed: _goHome,
-            ),
-            IconButton(
-              tooltip: 'Вкладки',
-              icon: Badge(
-                label: Text('${_tabs.length}'),
-                child: const Icon(Icons.tab),
-              ),
-              onPressed: _showTabs,
-            ),
             PopupMenuButton<String>(
               tooltip: 'Ещё',
               onSelected: (v) {
@@ -867,6 +1167,46 @@ class _BrowserPageState extends State<BrowserPage> {
                   child: LinearProgressIndicator(value: _cur.loading),
                 )
               : null,
+        ),
+        bottomNavigationBar: BottomAppBar(
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.spaceAround,
+            children: [
+              IconButton(
+                tooltip: 'Назад',
+                icon: const Icon(Icons.arrow_back),
+                onPressed: () => _handleBack(leave: false),
+              ),
+              IconButton(
+                tooltip: 'Вперёд',
+                icon: const Icon(Icons.arrow_forward),
+                onPressed: _forward,
+              ),
+              IconButton(
+                tooltip: 'На главный экран (загрузки)',
+                icon: const Icon(Icons.home_outlined),
+                onPressed: _goHome,
+              ),
+              IconButton(
+                tooltip: 'Вкладки',
+                icon: Badge(
+                  label: Text('${_tabs.length}'),
+                  child: const Icon(Icons.tab),
+                ),
+                onPressed: _showTabs,
+              ),
+              IconButton(
+                tooltip: 'История',
+                icon: const Icon(Icons.history),
+                onPressed: _openHistory,
+              ),
+              IconButton(
+                tooltip: 'Новая вкладка',
+                icon: const Icon(Icons.add),
+                onPressed: _newTab,
+              ),
+            ],
+          ),
         ),
         body: Listener(
           behavior: HitTestBehavior.translucent,
