@@ -15,6 +15,31 @@ const Duration _ioTimeout = Duration(seconds: 30);
 
 enum DlStatus { queued, running, paused, error, checking, done }
 
+/// Категории по расширению. Имя категории — название папки внутри папки загрузок.
+const Map<String, List<String>> _categoryExt = {
+  'Архивы': ['zip', 'rar', '7z', 'tar', 'gz', 'bz2', 'xz', 'iso'],
+  'Игры и программы': [
+    'pkg', 'ipa', 'apk', 'exe', 'msi', 'dmg', 'deb', 'rpm', 'appimage'
+  ],
+  'Видео': ['mp4', 'mkv', 'webm', 'mov', 'avi'],
+  'Музыка': ['mp3', 'flac', 'wav', 'm4a', 'ogg'],
+  'Документы': [
+    'pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'epub', 'txt'
+  ],
+  'Модели ИИ': ['gguf', 'safetensors'],
+};
+
+/// Категория файла по расширению. Всё неизвестное — «Прочее».
+String categoryFor(String name) {
+  final dot = name.lastIndexOf('.');
+  if (dot < 0) return 'Прочее';
+  final ext = name.substring(dot + 1).toLowerCase();
+  for (final e in _categoryExt.entries) {
+    if (e.value.contains(ext)) return e.key;
+  }
+  return 'Прочее';
+}
+
 class _Fatal implements Exception {
   _Fatal(this.msg);
   final String msg;
@@ -43,7 +68,7 @@ class Download extends ChangeNotifier {
   final Map<String, String> headers;
   final String? expectedSha256;
   String fileName;
-  Directory base; // папка для готового файла
+  Directory base; // папка загрузок (корень, категории создаются внутри)
   final Directory work; // блоки и манифест (внутри приложения)
   int connections;
   int created;
@@ -53,7 +78,7 @@ class Download extends ChangeNotifier {
   String? lastModified;
   bool ranges = true;
   List<String> hashes = []; // '' = блок не готов
-  String? dataPath; // частичный файл в папке загрузок, потом готовый файл
+  String? dataPath; // частичный файл, потом готовый файл
   String? savedPath;
   DlStatus status = DlStatus.queued;
   String? error;
@@ -209,11 +234,9 @@ class Download extends ChangeNotifier {
       ? hashes.isNotEmpty && hashes.every((h) => h.isNotEmpty)
       : _plainFinished;
 
+  /// ▶: докачивает недостающие блоки. Для готового файла это ремонт на месте.
   void start() {
     if (busy || _runFuture != null || status == DlStatus.done) return;
-    // Готовый файл с незавершёнными блоками (после проверки) не докачивается:
-    // его нужно начать заново.
-    if (savedPath != null && !_allDone()) return;
     _cancel = false;
     _fatal = false;
     error = null;
@@ -272,7 +295,7 @@ class Download extends ChangeNotifier {
     if (await j.exists()) await j.delete();
   }
 
-  /// Проверка блоков с диска. Испорченные блоки помечаются, и ▶ докачает только их.
+  /// Проверка блоков. Испорченные блоки помечаются, и ▶ докачает только их.
   Future<void> verify() async {
     if (busy || _runFuture != null || !ranges || hashes.isEmpty) return;
     if (dataPath == null) return;
@@ -328,7 +351,7 @@ class Download extends ChangeNotifier {
     } else if (bad > 0) {
       status = DlStatus.error;
       error = merged
-          ? 'Повреждено блоков: $bad. Готовый файл не ремонтируется: нажмите «Заново».'
+          ? 'Повреждено блоков: $bad. Нажмите ▶ — они докачаются и заменятся прямо в файле.'
           : 'Повреждено блоков: $bad. Нажмите ▶ — докачаются только они.';
     } else if (_cancel) {
       status = merged ? DlStatus.done : DlStatus.paused;
@@ -347,7 +370,7 @@ class Download extends ChangeNotifier {
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 20)
       ..autoUncompress = false
-      ..userAgent = 'Mozilla/5.0 (compatible; PrismMobile/0.5)';
+      ..userAgent = 'Mozilla/5.0 (compatible; PrismMobile/0.7)';
     _client = client;
     _givenUp.clear();
     _lastReceived = _received;
@@ -545,7 +568,8 @@ class Download extends ChangeNotifier {
     req.headers.set(HttpHeaders.acceptEncodingHeader, 'identity');
     req.headers.set(HttpHeaders.rangeHeader, 'bytes=$start-$end');
     final tag = etag;
-    final validator = (tag != null && !tag.startsWith('W/')) ? tag : lastModified;
+    final validator =
+        (tag != null && !tag.startsWith('W/')) ? tag : lastModified;
     if (validator != null) {
       req.headers.set(HttpHeaders.ifRangeHeader, validator);
     }
@@ -590,9 +614,22 @@ class Download extends ChangeNotifier {
     }
 
     final hash = sha256.convert(bytes).toString();
-    final tmp = File('${_blkPath(i)}.tmp');
-    await tmp.writeAsBytes(bytes, flush: true);
-    await tmp.rename(_blkPath(i));
+    final out = savedPath;
+    if (out != null) {
+      // Готовый файл: ремонт. Блок пишется прямо на своё место.
+      final raf = await File(out).open(mode: FileMode.append);
+      try {
+        await raf.setPosition(start);
+        await raf.writeFrom(bytes);
+        await raf.flush();
+      } finally {
+        await raf.close();
+      }
+    } else {
+      final tmp = File('${_blkPath(i)}.tmp');
+      await tmp.writeAsBytes(bytes, flush: true);
+      await tmp.rename(_blkPath(i));
+    }
     hashes[i] = hash;
     _scheduleSave();
   }
@@ -703,8 +740,10 @@ class Download extends ChangeNotifier {
     note = null;
   }
 
+  /// Готовый файл кладётся в папку своей категории внутри папки загрузок.
   Future<File> _freeTarget() async {
-    final dir = File(dataPath!).parent;
+    final dir = Directory('${base.path}/${categoryFor(fileName)}');
+    await dir.create(recursive: true);
     var target = File('${dir.path}/$fileName');
     var i = 1;
     while (await target.exists()) {
